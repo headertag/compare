@@ -1,15 +1,32 @@
 """Scheduled Lutron sequences; inference writes only a coalesced event mailbox."""
 from dataclasses import dataclass
-from datetime import datetime, time as daytime
+from datetime import datetime, time as daytime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import asyncio
 import json
+import logging
 import math
 import os
 import random
 import threading
 import time
+
+
+@lru_cache(maxsize=128)
+def sunrise_timestamp(day, latitude, longitude, timezone):
+    """Compute once per date/location. No sunrise means no activation window."""
+    try:
+        from astral import Observer
+        from astral.sun import sunrise
+        return sunrise(Observer(latitude, longitude), date=day,
+                       tzinfo=ZoneInfo(timezone)).timestamp()
+    except (ImportError, ValueError) as error:
+        logging.getLogger(__name__).warning(
+            '[LIGHTING] sunrise unavailable on %s (%s); activation disabled for this window',
+            day, type(error).__name__)
+        return None
 
 
 @dataclass(frozen=True)
@@ -25,6 +42,8 @@ class LightingConfig:
     timezone: str = 'America/Toronto'
     start_time: str = '01:00'
     end_time: str = '06:00'
+    latitude: float | None = None
+    longitude: float | None = None
     bridge_host: str = ''
     credentials_dir: str = '.local/lighting/credentials'
     state_path: str = '.local/lighting/state.json'
@@ -47,10 +66,18 @@ class LightingConfig:
         if not isinstance(self.enabled, bool):
             raise ValueError('lighting.enabled must be boolean')
         ZoneInfo(self.timezone)
-        for value in (self.start_time, self.end_time):
-            if len(value) != 5 or value[2] != ':':
+        times = (self.start_time,) if self.end_time == 'sunrise' else (self.start_time, self.end_time)
+        for value in times:
+            if not isinstance(value, str) or len(value) != 5 or value[2] != ':':
                 raise ValueError('lighting times must use HH:MM')
             daytime.fromisoformat(value)
+        for name, limit in (('latitude', 90), ('longitude', 180)):
+            value = getattr(self, name)
+            if value is None and self.end_time != 'sunrise':
+                continue
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or not -limit <= value <= limit):
+                raise ValueError(f'lighting.{name} must be a coordinate between {-limit} and {limit}')
         if self.start_time == self.end_time:
             raise ValueError('lighting start_time and end_time must differ')
         for name in ('step_seconds', 'hold_seconds', 'jitter_seconds', 'event_max_age_seconds',
@@ -71,7 +98,19 @@ class LightingConfig:
                 raise ValueError('lighting level must be an integer from 1 to 100')
 
     def in_window(self, wall_time):
-        current = datetime.fromtimestamp(wall_time, ZoneInfo(self.timezone)).time()
+        local = datetime.fromtimestamp(wall_time, ZoneInfo(self.timezone))
+        if self.end_time == 'sunrise':
+            start = datetime.combine(local.date(), daytime.fromisoformat(self.start_time), local.tzinfo)
+            if wall_time < start.timestamp():
+                start -= timedelta(days=1)
+            end = sunrise_timestamp(start.date(), self.latitude, self.longitude, self.timezone)
+            if end is None:
+                return False
+            if end <= start.timestamp():
+                end = sunrise_timestamp(start.date() + timedelta(days=1), self.latitude,
+                                        self.longitude, self.timezone)
+            return end is not None and start.timestamp() <= wall_time < end
+        current = local.time()
         start, end = daytime.fromisoformat(self.start_time), daytime.fromisoformat(self.end_time)
         return start <= current < end if start < end else current >= start or current < end
 

@@ -99,7 +99,9 @@ lighting:
   enabled: false
   timezone: "America/Toronto"
   start_time: "01:00" # Inclusive; use "18:00" for an evening test
-  end_time: "06:00" # Exclusive; supports windows crossing midnight
+  end_time: "sunrise" # Or an exclusive HH:MM end; supports windows crossing midnight
+  latitude: 43.6532 # Toronto city centre; set to your location for sunrise
+  longitude: -79.3832
   bridge_host: "192.168.2.133" # Your Lutron bridge LAN address
   credentials_dir: ".local/lighting/credentials" # client.key, client.crt, bridge.crt
   state_path: ".local/lighting/state.json" # Recovery journal; keep writable/private

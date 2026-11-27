@@ -278,3 +278,102 @@ def test_failed_restore_does_not_block_other_lights(tmp_path):
         service.close()
     assert client.data == {'1': 0, '2': 25}
     assert not Path(cfg.state_path).exists()
+
+
+def solar_config(**kwargs):
+    return config(end_time='sunrise', latitude=43.6532, longitude=-79.3832, **kwargs)
+
+
+def test_toronto_sunrise_boundary():
+    from datetime import date
+    from lighting import sunrise_timestamp
+    cfg = solar_config()
+    end = sunrise_timestamp(date(2026, 11, 27), cfg.latitude, cfg.longitude, cfg.timezone)
+    # Astral 3.2, sea-level Toronto observer: 07:26:54 EST on this date.
+    local_end = datetime.fromtimestamp(end, ZoneInfo(cfg.timezone))
+    assert (local_end.hour, local_end.minute) == (7, 26)
+    assert not cfg.in_window(wall(0, 59))
+    assert cfg.in_window(wall(1))
+    assert cfg.in_window(end - .001)
+    assert not cfg.in_window(end)
+    assert not cfg.in_window(wall(12))
+
+
+def test_evening_test_window_continues_until_following_sunrise():
+    cfg = solar_config(start_time='18:00')
+    assert not cfg.in_window(wall(17, 59))
+    assert cfg.in_window(wall(18))
+    assert cfg.in_window(wall(23))
+    assert cfg.in_window(wall(0))  # Continuation of the previous evening.
+    assert cfg.in_window(wall(7))
+    assert not cfg.in_window(wall(8))
+    assert not cfg.in_window(wall(12))
+
+
+@pytest.mark.parametrize('day,hour,minute,offset', [
+    ((2026, 3, 7), 6, 43, -5), ((2026, 3, 8), 7, 42, -4),
+    ((2026, 10, 31), 7, 52, -4), ((2026, 11, 1), 6, 53, -5)])
+def test_sunrise_uses_local_dst(day, hour, minute, offset):
+    from datetime import date
+    from lighting import sunrise_timestamp
+    cfg = solar_config()
+    end = sunrise_timestamp(date(*day), cfg.latitude, cfg.longitude, cfg.timezone)
+    local_end = datetime.fromtimestamp(end, ZoneInfo(cfg.timezone))
+    assert (local_end.hour, local_end.minute) == (hour, minute)
+    assert local_end.utcoffset().total_seconds() == offset * 3600
+    assert cfg.in_window(end - 1)
+    assert not cfg.in_window(end)
+
+
+@pytest.mark.parametrize('kwargs', [dict(latitude=None, longitude=-79), dict(latitude=43, longitude=None),
+                                   dict(latitude=91, longitude=0), dict(latitude=0, longitude=-181),
+                                   dict(latitude=True, longitude=0), dict(latitude=float('nan'), longitude=0)])
+def test_sunrise_requires_valid_coordinates(kwargs):
+    with pytest.raises(ValueError):
+        config(end_time='sunrise', **kwargs)
+
+
+def test_sunrise_calculation_cached_per_day(monkeypatch):
+    from lighting import sunrise_timestamp
+    from astral import sun
+    sunrise_timestamp.cache_clear()
+    calls = []
+    original = sun.sunrise
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(sun, 'sunrise', counted)
+    cfg = solar_config()
+    for _ in range(100):
+        assert cfg.in_window(wall(2))
+    assert len(calls) == 1
+    sunrise_timestamp.cache_clear()
+
+
+def test_no_sunrise_fails_closed_and_logs_once(caplog):
+    from lighting import sunrise_timestamp
+    sunrise_timestamp.cache_clear()
+    cfg = config(end_time='sunrise', latitude=89, longitude=0, timezone='UTC')
+    stamp = datetime(2026, 6, 21, 2, tzinfo=ZoneInfo('UTC')).timestamp()
+    for _ in range(5):
+        assert not cfg.in_window(stamp)
+    assert sum('sunrise unavailable' in record.message for record in caplog.records) == 1
+    sunrise_timestamp.cache_clear()
+
+
+def test_sunrise_closes_worker_window_and_restores(tmp_path):
+    from datetime import date
+    from lighting import sunrise_timestamp
+    cfg = solar_config(state_path=str(tmp_path/'state.json'), step_seconds=0, hold_seconds=999)
+    end = sunrise_timestamp(date(2026, 11, 27), cfg.latitude, cfg.longitude, cfg.timezone)
+    clock = [end - 1]
+    client = FakeClient(cfg)
+    service = LightingService(cfg, client_factory=lambda _: client, wall_clock=lambda: clock[0], logger=lambda _: None)
+    service.start(); service.offer()
+    try:
+        wait_for(lambda: len(client.commands) == 2)
+        clock[0] = end
+        wait_for(lambda: len(client.commands) == 4)
+        assert client.commands[-2:] == [('2', 25), ('1', 0)]
+    finally:
+        service.close()

@@ -18,3 +18,4 @@ seaborn
 scipy
 imageio-ffmpeg>=0.5
 pylutron-caseta==0.30.1
+astral==3.2

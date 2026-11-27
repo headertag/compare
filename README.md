@@ -346,10 +346,18 @@ No HomeKit unpairing is required. Keep `client.key`, `client.crt`, `bridge.crt`,
 `bridge.json` (containing the bridge `host`) under the private credentials directory.
 The `.local/` directory is excluded from version control.
 
-The default eligibility window is **01:00–06:00 in America/Toronto**, independent
-of the host's timezone. Windows can cross midnight: setting `start_time: "18:00"`
-and `end_time: "06:00"` allows an evening test. Restart the application after
-changing configuration. Lighting is disabled by default.
+The example eligibility window is **01:00–sunrise in America/Toronto**, independent
+of the host's timezone. Set `end_time: "sunrise"` with `latitude` and `longitude`
+for your location (the example uses Toronto city centre). Astral calculates
+sunrise locally and caches each day's result; no weather service or internet
+request is needed. The timezone handles daylight-saving changes. A fixed HH:MM
+end remains supported for existing configurations.
+
+Windows can cross midnight: setting `start_time: "18:00"` and leaving the end at
+`"sunrise"` allows an evening test through the following morning's sunrise.
+If sunrise cannot be calculated for a date, such as a polar day/night, that
+window stays inactive. Restart the application after changing configuration.
+Lighting is disabled by default.
 
 Only current-frame detections that pass the existing confidence, trajectory,
 and ensemble score gates trigger the sequence. Accepted evidence resets the
