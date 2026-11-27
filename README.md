@@ -334,6 +334,59 @@ may need an appropriate detector input resolution or model. Unit tests use scrip
 and mocked backends without model downloads (`python -m pytest`). Model loading
 is lazy; legacy global model attributes initialize on first access.
 
+## Scheduled person-triggered lighting
+
+Optional Lutron Caséta lighting runs in a separate worker, so bridge connections,
+light commands, and sequence delays do not block inference or Telegram uploads.
+Enable the `lighting` section in `config.yaml.example` after provisioning local
+bridge credentials and replacing the example device IDs and names with your
+inventory. `pylutron-caseta==0.30.1` provides the local connection; follow its
+[one-time pairing instructions](https://github.com/gurumitts/pylutron-caseta/blob/dev/README.md).
+No HomeKit unpairing is required. Keep `client.key`, `client.crt`, `bridge.crt`, and
+`bridge.json` (containing the bridge `host`) under the private credentials directory.
+The `.local/` directory is excluded from version control.
+
+The default eligibility window is **01:00–06:00 in America/Toronto**, independent
+of the host's timezone. Windows can cross midnight: setting `start_time: "18:00"`
+and `end_time: "06:00"` allows an evening test. Restart the application after
+changing configuration. Lighting is disabled by default.
+
+Only current-frame detections that pass the existing confidence, trajectory,
+and ensemble score gates trigger the sequence. Accepted evidence resets the
+inactivity timer even during Telegram cooldown or media upload. No suppressed
+Telegram event or retained video frame is replayed to lighting. A continuously
+qualifying person extends the timer; a new track ID is not required.
+
+The configured lights turn on in order, separated by `step_seconds` (default 3).
+After the latest qualifying observation, the worker waits `hold_seconds` (300)
+plus a random 0–`jitter_seconds` (60), then restores the lights in reverse order.
+The requested level never dims an already brighter light. Original levels are
+saved before changes: lights initially off return off, and lights already on
+return to their previous brightness. A fresh qualifying observation during the
+reverse sequence resumes the forward sequence and resets the timer. Closing
+the eligibility window starts restoration rather than accepting new events.
+
+A private recovery journal records original levels before commands. Restart
+recovery restores an interrupted sequence rather than replaying it. Bridge
+failures are logged and retried with bounded calls; outdated start events are
+discarded. A disconnected or unpowered bridge cannot execute restoration until
+it becomes reachable again. Keep the recovery file across deployments.
+
+For UAT, turn the chosen lights off yourself, select a window containing the
+test time, and walk through a camera pane. Verify the forward order, walk again
+before expiry to verify the reset, and then allow the hold time plus jitter to
+elapse. `[LIGHTING]` logs explain the sequence without exposing credentials.
+
+## YOLO26
+
+YOLO26 detection checkpoints use the existing single full-frame Ultralytics
+inference path, followed by independent pane tracking. Use `type: ultralytics`
+with `name: yolo26m.pt` and Ultralytics 8.4.0 or newer. Enable only the desired
+model to avoid multiplying inference work. See [migration and validation notes](docs/yolo26-migration.md)
+for the medium-model configuration, offline CUDA checks, and rollback guidance.
+Model confidence scores can change across generations; keep the initial gate
+explicit and validate both missed detections and false positives during UAT.
+
 ## Enlarged person previews and Telegram history clips
 
 ![Enlarged person insets and 60-frame alert history](docs/assets/person-zoom.gif)

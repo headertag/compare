@@ -12,8 +12,9 @@ imagehash
 pytest
 Flask
 timm
-ultralytics
+ultralytics>=8.4.0
 pandas
 seaborn
 scipy
 imageio-ffmpeg>=0.5
+pylutron-caseta==0.30.1

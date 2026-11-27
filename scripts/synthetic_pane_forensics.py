@@ -121,6 +121,7 @@ def reproduce(case='wall_then_person', seed=SEED, output=None, drain_pending=Fal
     pipeline.detectors = [detector]
     state = SimpleNamespace(index=-1)
     records, submissions, histories, dispatchers = [], [], [], []
+    lighting_offers, lighting_instances = [], []
     total_frames = 410 if drain_pending else 12
     from alert_dispatch import AlertDispatcher
     def dispatcher_factory(*args):
@@ -156,6 +157,22 @@ def reproduce(case='wall_then_person', seed=SEED, output=None, drain_pending=Fal
                                     clip_frames=len(snapshot)))
             return True
 
+    class Lighting:
+        """Never connect to real lights, even if the local config enables them."""
+        def __init__(self, config):
+            self.close_calls = 0
+            lighting_instances.append(self)
+
+        def start(self):
+            pass
+
+        def offer(self):
+            lighting_offers.append(dict(frame=state.index,
+                                        seconds=state.index*step_seconds))
+
+        def close(self):
+            self.close_calls += 1
+
     def history_factory(config):
         history = AlertHistory(config)
         histories.append(history)
@@ -180,7 +197,7 @@ def reproduce(case='wall_then_person', seed=SEED, output=None, drain_pending=Fal
     overrides = dict(get_camera_manager=lambda:Camera(), get_model_pipeline=lambda:pipeline,
                      RuntimeHealth=Health, start_preview_server=lambda **kw:None,
                      get_broadcaster=lambda:SimpleNamespace(update_frame=encode),
-                     initialize_bot=lambda:None, AlertMediaSender=Sender,
+                     initialize_bot=lambda:None, AlertMediaSender=Sender, LightingService=Lighting,
                      AlertHistory=history_factory, AlertDispatcher=dispatcher_factory, datetime=Clock, DEBUG_MODE=False,
                      EXECUTION_MODE='sequential', INTER_FRAME_DELAY=0,
                      ALERT_SENSITIVITY_THRESHOLD=2.3, MIN_ALERT_INTERVAL=interval_seconds,
@@ -206,6 +223,8 @@ def reproduce(case='wall_then_person', seed=SEED, output=None, drain_pending=Fal
                   submissions=submissions, wall_history_frames=len(wall_clip),
                   pending_focus=[list(k) for k in dispatchers[0].pending],
                   detector_calls=detector.calls, observations=observations,
+                  lighting_offers=lighting_offers,
+                  lighting_close_calls=sum(instance.close_calls for instance in lighting_instances),
                   detector_is_scripted=True)
     if output:
         folder=Path(output)/case;folder.mkdir(parents=True,exist_ok=True)

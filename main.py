@@ -1,5 +1,7 @@
 import time
 import random
+import signal
+import threading
 from collections import Counter
 from datetime import datetime
 import torch
@@ -28,6 +30,7 @@ from alerts import initialize_bot, AlertMediaSender
 from alert_media import MediaConfig, AlertHistory, draw_person_zoom
 from streamer import start_preview_server, get_broadcaster
 from model_loader import get_model_pipeline
+from lighting import LightingService
 
 def main(frame_callback=None):
     """
@@ -54,10 +57,23 @@ def main(frame_callback=None):
     sender = AlertMediaSender(bot, media, health=health)
     dispatcher = AlertDispatcher(MIN_ALERT_INTERVAL, ALERT_COOLDOWN_THRESHOLD,
                                  int(media.history_max_mb * 1024 * 1024))
+    lighting = LightingService(config.get('lighting', {}))
+    lighting.start()
+    if config.get('lighting', {}).get('enabled', False):
+        settings = config['lighting']
+        print(f"[LIGHTING] enabled window={settings.get('start_time', '01:00')}-"
+              f"{settings.get('end_time', '06:00')} timezone={settings.get('timezone', 'America/Toronto')} "
+              f"steps={len(settings.get('sequence', []))}", flush=True)
 
     # Give camera time to warm up
     time.sleep(2)
 
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        def terminate(signum, frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, terminate)
     try:
         while True:
             # Get latest frame from camera manager
@@ -117,6 +133,11 @@ def main(frame_callback=None):
                               for pane, x1, y1, x2, y2 in pane_bounds(img.shape, pipeline.tracking_config)]
             else:
                 candidates = [(sum(results), (0., 0., 1., 1.), None)]
+            # Fresh qualified evidence extends lighting even when Telegram is
+            # cooling down or uploading. No media history is replayed to lights.
+            if any(score >= ALERT_SENSITIVITY_THRESHOLD and score > 0
+                   for score, _, _ in candidates):
+                lighting.offer()
             # Only current-frame qualifying panes compete. Suppressed events are discarded.
             for score, focus, event_ids in sorted(candidates, key=lambda item: item[0], reverse=True):
                 if score >= ALERT_SENSITIVITY_THRESHOLD and score > 0:
@@ -144,6 +165,9 @@ def main(frame_callback=None):
         print(f"An error occurred: {type(e).__name__}", flush=True)
         raise
     finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        lighting.close()
         # Stop camera (only releases if no other consumers)
         camera.stop()
         print("Main program exiting.")

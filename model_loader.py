@@ -218,7 +218,7 @@ class YOLOv5Detector(BaseDetector):
                         break
 
 class UltralyticsDetector(BaseDetector):
-    """Ultralytics modern YOLO (YOLO11, YOLOv8, RT-DETR) handler."""
+    """Ultralytics modern YOLO (YOLO26, YOLO11, YOLOv8, RT-DETR) handler."""
     def __init__(self, key, config_dict, device):
         super().__init__(key, config_dict, device)
         if "color" not in config_dict:
@@ -251,7 +251,9 @@ def create_detector(key: str, config_dict: dict, device: torch.device) -> BaseDe
     name_str = config_dict.get("name", key).lower()
     key_str = key.lower()
 
-    if model_type in ("ultralytics", "yolo11", "yolov8", "rtdetr") or "yolo11" in key_str or "yolov8" in key_str or "yolo11" in name_str or "yolov8" in name_str:
+    if (model_type in ("ultralytics", "yolo26", "yolo11", "yolov8", "rtdetr")
+            or any(family in key_str or family in name_str
+                   for family in ("yolo26", "yolo11", "yolov8"))):
         return UltralyticsDetector(key, config_dict, device)
     elif model_type == "rf_detr" or "rf_detr" in key_str or "rf-detr" in key_str or "rf_detr" in name_str or "rf-detr" in name_str:
         return RfDetrDetector(key, config_dict, device)

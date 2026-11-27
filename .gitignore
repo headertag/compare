@@ -34,3 +34,4 @@ compare4.py
 compare3*
 
 .runtime/
+.local/

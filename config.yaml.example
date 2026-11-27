@@ -75,6 +75,13 @@ models:
     confidence_threshold: 0.5
     weight: 0.5
     color: [50, 205, 50]
+  yolo26m:
+    type: "ultralytics"
+    name: "yolo26m.pt" # Requires ultralytics >=8.4.0; choose only the models you need
+    enabled: false
+    confidence_threshold: 0.65 # Revalidate on your scenes; scores differ between models
+    weight: 5.0
+    color: [50, 205, 50]
   rtdetr_large:
     type: "ultralytics"
     name: "rtdetr-l.pt" # Real-time DETR transformer (32.1M params, ~53.1 mAP)
@@ -85,6 +92,35 @@ models:
 
 dashboard:
   remove_background: false
+
+# Optional local Lutron lighting. Qualifying detections reset the timer even
+# during Telegram cooldown; ordinary preview boxes do not trigger lights.
+lighting:
+  enabled: false
+  timezone: "America/Toronto"
+  start_time: "01:00" # Inclusive; use "18:00" for an evening test
+  end_time: "06:00" # Exclusive; supports windows crossing midnight
+  bridge_host: "192.168.2.133" # Your Lutron bridge LAN address
+  credentials_dir: ".local/lighting/credentials" # client.key, client.crt, bridge.crt
+  state_path: ".local/lighting/state.json" # Recovery journal; keep writable/private
+  step_seconds: 3
+  hold_seconds: 300 # Reset by each new current-frame qualifying observation
+  jitter_seconds: 60 # Adds a random 0..60 seconds to the hold time
+  event_max_age_seconds: 5 # Never start a delayed sequence from stale evidence
+  command_timeout_seconds: 8
+  retry_seconds: 5
+  # Replace these IDs/names with your authenticated bridge inventory.
+  # Brighter existing lights remain brighter; original levels restore in reverse.
+  sequence:
+    - device_id: "15"
+      name: "Hallway_Main Lights" # Must exactly match your bridge's name
+      level: 75
+    - device_id: "8"
+      name: "Kitchen_Main Lights"
+      level: 75
+    - device_id: "9"
+      name: "Kitchen_Island Lights"
+      level: 75
 
 # Trajectory evidence is opt-in; use min_movement_frames: 3 for a 3x3 camera wall.
 tracking:

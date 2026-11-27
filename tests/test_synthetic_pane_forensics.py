@@ -85,3 +85,34 @@ def test_first_person_alert_includes_its_prequalification_observations():
     first = result['submissions'][0]
     assert first['frame'] == 5  # No waiting for future frames or delayed notification.
     assert first['clip_frames'] == 3  # Observed frames 3, 4, 5; qualification at 5.
+
+
+def test_lighting_receives_fresh_qualified_frames_during_telegram_cooldown():
+    result = reproduce('wall_then_person')
+    qualified_frames = [frame['frame'] for frame in result['frames']
+                        if any(score >= 2.3 for score in frame['pane_scores'].values())]
+    offered_frames = [offer['frame'] for offer in result['lighting_offers']]
+    assert offered_frames == qualified_frames
+    assert len(result['submissions']) == 1
+    first_alert_frame = result['submissions'][0]['frame']
+    # Later fresh detections still refresh lighting, despite Telegram's gate.
+    assert any(frame > first_alert_frame for frame in offered_frames)
+    assert result['lighting_close_calls'] == 1
+
+
+def test_lighting_has_no_delayed_offers_after_person_leaves():
+    result = reproduce('wall_then_person', drain_pending=True)
+    assert result['detector_calls'] == 410
+    assert result['lighting_offers']
+    assert all(offer['frame'] < 12 for offer in result['lighting_offers'])
+    assert not any(frame['pane_scores'] for frame in result['frames'][12:])
+    assert result['lighting_close_calls'] == 1
+
+
+def test_lighting_notified_once_per_frame_when_multiple_panes_qualify():
+    result = reproduce('simultaneous')
+    both = [frame['frame'] for frame in result['frames'] if len(frame['pane_scores']) == 2]
+    assert both
+    offered_frames = [offer['frame'] for offer in result['lighting_offers']]
+    assert len(offered_frames) == len(set(offered_frames))
+    assert all(frame in offered_frames for frame in both)
