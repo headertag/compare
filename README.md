@@ -585,8 +585,12 @@ at `upload_timeout_seconds` (20 seconds), with at most `upload_attempts` (3)
 attempts per upload and exponential backoff from `retry_backoff_seconds` (1 second).
 Transient transport failures, timeouts, Telegram 429 and 5xx responses retry.
 Permanent Telegram errors do not. Server `retry_after` is honored only if it fits
-the remaining deadline. Recipients share the remaining budget fairly; a failed
-recipient never causes a successful recipient to be resent the clip.
+the remaining deadline. The clip is encoded once, then up to four recipients
+upload concurrently with independent retries. Each upload uses the remaining
+overall deadline; one stalled recipient does not hold up another active upload.
+A failed recipient never causes a successful recipient to be resent the clip.
+Logs identify recipients by configuration order and include encoding and delivery
+timings without exposing chat IDs or credentials.
 
 Encoding and file uploads run in supervised subprocesses. Deadline expiry kills
 the process group, including the encoder, rather than leaving an upload thread

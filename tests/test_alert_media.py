@@ -1,5 +1,9 @@
 import io
+import subprocess
+import sys
 import threading
+import textwrap
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
@@ -100,7 +104,7 @@ def test_video_encoding_failure_falls_back_to_independent_photo_streams():
     bot.sendPhoto.side_effect = lambda chat, photo, **kw: sent.append((chat, photo.read()))
     with patch('alert_media.encode_alert_video', side_effect=RuntimeError('no encoder')):
         sender.send_snapshot(frames)
-    assert sent == [(1, frames[-1].jpeg), (2, frames[-1].jpeg)]
+    assert sorted(sent) == [(1, frames[-1].jpeg), (2, frames[-1].jpeg)]
     bot.sendVideo.assert_not_called()
     assert all("caption" not in call.kwargs for call in bot.sendPhoto.call_args_list)
 
@@ -120,7 +124,7 @@ def test_video_upload_failure_falls_back_only_for_failed_recipient(tmp_path):
     bot.sendPhoto.side_effect = lambda chat, photo, **kw: photos.append(chat)
     with patch('alert_media.encode_alert_video', side_effect=encode):
         sender.send_snapshot((HistoryFrame(jpeg(), 0), HistoryFrame(jpeg(), 1)))
-    assert videos == [(1, b'video'), (2, b'video')]
+    assert sorted(videos) == [(1, b'video'), (2, b'video')]
     assert all("caption" not in call.kwargs for call in bot.sendVideo.call_args_list)
     assert photos == [1]
 
@@ -141,6 +145,147 @@ def test_submission_remains_nonblocking_with_a_busy_encoder():
         finally:
             release.set()
             sender.queue.join()
+
+
+def test_fast_recipient_delivers_during_another_recipients_retry_without_queuing():
+    """One failed chat must not delay another or release the active-clip slot."""
+    retry_started = threading.Event()
+    release_retry = threading.Event()
+    fast_delivery_reported = threading.Event()
+    clip_complete = threading.Event()
+    bot, health = MagicMock(), MagicMock()
+    streams, payloads, statuses, attempts = [], [], [], {}
+    encoded_paths = []
+
+    def encode(frames, path, fps, **kwargs):
+        path.write_bytes(b'one immutable encoded clip')
+        encoded_paths.append(path)
+
+    def upload(chat, clip, **kwargs):
+        attempts[chat] = attempts.get(chat, 0) + 1
+        streams.append(clip)
+        payloads.append((chat, clip.read()))
+        if chat == 1:
+            if attempts[chat] == 1:
+                raise TimeoutError('first attempt failed')
+            retry_started.set()
+            assert release_retry.wait(5), 'test did not release the stalled recipient'
+            assert Path(clip.name).exists()
+        else:
+            assert retry_started.wait(5), 'first recipient never reached its retry'
+
+    def update_health(**values):
+        statuses.append(values)
+        if values.get('last_delivery_recipients') == 1 and values.get('last_delivery_at'):
+            fast_delivery_reported.set()
+        if 'media_busy_since' in values and values['media_busy_since'] is None:
+            clip_complete.set()
+
+    bot.sendVideo.side_effect = upload
+    health.update.side_effect = update_health
+    frames = (HistoryFrame(jpeg(), 0), HistoryFrame(jpeg(20), 1))
+    with patch('alert_media.encode_alert_video', side_effect=encode) as encoder:
+        sender = AlertMediaSender(bot, MediaConfig(retry_backoff_seconds=.001),
+                                  chat_ids=[1, 2], health=health)
+        try:
+            assert sender.submit(frames)
+            assert retry_started.wait(3)
+            assert fast_delivery_reported.wait(3), 'fast recipient was blocked by another recipient'
+            assert not clip_complete.is_set()
+            assert encoded_paths[0].exists()
+            assert not sender.submit(frames)
+            assert not sender.submit(frames)
+        finally:
+            release_retry.set()
+            assert clip_complete.wait(5), 'sender did not finish after retry was released'
+            sender.queue.join()
+
+    assert encoder.call_count == 1
+    assert attempts == {1: 2, 2: 1}
+    assert all(payload == b'one immutable encoded clip' for _, payload in payloads)
+    assert len({id(stream) for stream in streams}) == 3
+    assert all(stream.closed for stream in streams)
+    assert not encoded_paths[0].exists()
+    assert [s['last_delivery_recipients'] for s in statuses if 'last_delivery_recipients' in s][-1] == 2
+    assert [s['media_error'] for s in statuses if 'media_error' in s][-1] is None
+    bot.sendPhoto.assert_not_called()
+
+
+def test_recipient_parallelism_is_bounded_for_a_large_chat_list():
+    bot = MagicMock()
+    sender = sender_without_thread(bot, MediaConfig(video_enabled=False))
+    sender.chat_ids = list(range(7))
+    four_started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    lock = threading.Lock()
+    active, peak, delivered, failures = 0, 0, [], []
+
+    def upload(chat, photo, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active == 4:
+                four_started.set()
+        try:
+            assert release.wait(5)
+            delivered.append((chat, photo.read()))
+        finally:
+            with lock:
+                active -= 1
+
+    def send():
+        try:
+            sender.send_snapshot((HistoryFrame(b'jpeg', 0),))
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            finished.set()
+
+    bot.sendPhoto.side_effect = upload
+    worker = threading.Thread(target=send, daemon=True)
+    worker.start()
+    try:
+        assert four_started.wait(3), 'four recipients should be able to upload together'
+    finally:
+        release.set()
+        assert finished.wait(5)
+        worker.join()
+    assert not failures
+    assert peak == 4
+    assert sorted(delivered) == [(chat, b'jpeg') for chat in range(7)]
+
+
+def test_no_recipients_does_not_start_an_invalid_worker_pool():
+    bot = MagicMock()
+    sender = sender_without_thread(bot, MediaConfig(video_enabled=False))
+    sender.chat_ids = []
+    sender.health = MagicMock()
+    sender.send_snapshot((HistoryFrame(b'jpeg', 0),))
+    bot.sendPhoto.assert_not_called()
+    bot.sendVideo.assert_not_called()
+    assert sender.health.update.call_args.kwargs['last_delivery_recipients'] == 0
+
+
+def test_stalled_recipient_does_not_hold_process_open_at_shutdown():
+    script = textwrap.dedent('''
+        import threading
+        from alert_media import HistoryFrame, MediaConfig
+        from alerts import AlertMediaSender
+
+        started = threading.Event()
+        class StalledBot:
+            def sendPhoto(self, *args, **kwargs):
+                started.set()
+                threading.Event().wait(30)
+
+        sender = AlertMediaSender(StalledBot(), MediaConfig(video_enabled=False), chat_ids=[1, 2])
+        assert sender.submit((HistoryFrame(b'jpeg', 0),))
+        assert started.wait(3), 'synthetic upload did not start'
+        # Exit while recipients are blocked, as happens when the service stops.
+    ''')
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True,
+                            text=True, timeout=8)
+    assert result.returncode == 0, result.stderr
 
 
 def test_preview_encoded_jpeg_is_the_same_one_saved_and_buffered(tmp_path):

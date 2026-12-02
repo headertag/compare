@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from unittest.mock import Mock, patch
 
@@ -103,14 +104,50 @@ def test_encoding_deadline_path_produces_real_multiframe_video(tmp_path):
     video.release()
 
 
-def test_alert_total_budget_shared_between_recipients_including_fallback():
-    clock=FakeClock();sender=retry_sender();sender.chat_ids=[1,2];sender.bot=Mock();sender.health=Mock()
-    def stall(*args,timeout_seconds,**kw):
-        clock.now+=timeout_seconds;raise TimeoutError()
-    sender.bot.sendVideo.side_effect=stall;sender.bot.sendPhoto.side_effect=stall
-    def encode(frames,path,fps,**kw):clock.now+=2;path.write_bytes(b'video')
-    with patch('alerts.time.monotonic',clock.monotonic),patch('alerts.time.sleep',clock.sleep),patch('alert_media.encode_alert_video',side_effect=encode):
-        sender.send_snapshot((HistoryFrame(b'jpeg',0),))
-    assert clock.now<=60
-    assert {c.args[0] for c in sender.bot.sendVideo.call_args_list}=={1,2}
-    assert sender.health.update.call_args.kwargs['last_delivery_recipients']==0
+def test_parallel_recipients_share_absolute_deadline_including_encoding_and_fallback():
+    # Parallel waits advance each worker's timeline, not the sum of both timelines.
+    class ParallelClock:
+        def __init__(self):
+            self.local = threading.local()
+            self.local.now = 0.
+            self.upload_start = 0.
+
+        def monotonic(self):
+            return getattr(self.local, 'now', self.upload_start)
+
+        def advance(self, seconds):
+            self.local.now = self.monotonic() + seconds
+
+    clock = ParallelClock()
+    sender = retry_sender()
+    sender.chat_ids = [1, 2]
+    sender.bot, sender.health = Mock(), Mock()
+    first_attempts = threading.Barrier(2)
+    limits, ended_at, encoding_limits = {1: [], 2: []}, {}, []
+
+    def stall(chat, clip, *, timeout_seconds, **kwargs):
+        limits[chat].append(timeout_seconds)
+        if len(limits[chat]) == 1:
+            # Both recipients must start before either finishes its first upload.
+            first_attempts.wait(timeout=3)
+        clock.advance(timeout_seconds)
+        ended_at[chat] = clock.monotonic()
+        raise TimeoutError()
+
+    def encode(frames, path, fps, *, timeout_seconds):
+        encoding_limits.append(timeout_seconds)
+        clock.advance(2)
+        clock.upload_start = clock.monotonic()
+        path.write_bytes(b'video')
+
+    sender.bot.sendVideo.side_effect = stall
+    with patch('alerts.time.monotonic', clock.monotonic), \
+         patch('alerts.time.sleep', clock.advance), \
+         patch('alert_media.encode_alert_video', side_effect=encode):
+        sender.send_snapshot((HistoryFrame(b'jpeg', 0),))
+    assert encoding_limits == [60]
+    assert limits == {1: [20, 20, 15], 2: [20, 20, 15]}
+    assert ended_at == {1: 60, 2: 60}
+    # Neither photo fallback gets a fresh budget after the overall deadline.
+    sender.bot.sendPhoto.assert_not_called()
+    assert sender.health.update.call_args.kwargs['last_delivery_recipients'] == 0

@@ -23,7 +23,7 @@ def send_alert(bot, image_path='ALERT.jpg'):
 
 
 class AlertMediaSender:
-    """One active encoding/upload; busy submissions are discarded without buffering."""
+    """One active clip, concurrent recipients; busy submissions are discarded."""
     def __init__(self, bot, media_config, chat_ids=None, health=None):
         import queue
         import threading
@@ -67,7 +67,7 @@ class AlertMediaSender:
         if getattr(self, "health", None) is not None:
             self.health.update(**values)
 
-    def _retry_upload(self, action, deadline):
+    def _retry_upload(self, action, deadline, *, recipient=None, kind='media'):
         import subprocess
         from media_transport import MediaDeliveryError
         for attempt in range(self.config.upload_attempts):
@@ -75,7 +75,10 @@ class AlertMediaSender:
             if remaining <= 0:
                 raise TimeoutError('Media delivery deadline reached')
             try:
-                return action(min(self.config.upload_timeout_seconds, remaining))
+                timeout = min(self.config.upload_timeout_seconds, remaining)
+                debug_print(f'[MEDIA] upload recipient={recipient} kind={kind} '
+                            f'attempt={attempt+1} timeout_seconds={timeout:.3f}')
+                return action(timeout)
             except Exception as exc:
                 retryable = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, OSError)) or (
                     isinstance(exc, MediaDeliveryError) and exc.retryable)
@@ -85,20 +88,57 @@ class AlertMediaSender:
                             getattr(exc, 'retry_after', 0))
                 if delay >= deadline-time.monotonic():
                     raise TimeoutError('Media delivery deadline reached') from exc
-                print(f'[MEDIA] retry attempt={attempt+2} delay_seconds={delay:g} reason={safe_media_error(exc)}', flush=True)
+                print(f'[MEDIA] retry recipient={recipient} kind={kind} attempt={attempt+2} '
+                      f'delay_seconds={delay:g} reason={safe_media_error(exc)}', flush=True)
                 time.sleep(delay)
 
-    def send_snapshot(self, frames):
+    def _send_recipient(self, chat_id, recipient, frames, video, deadline, started):
+        """Independent streams/retries, bounded by the clip's absolute deadline."""
         import io
+        failures = []
+        try:
+            if video is not None:
+                try:
+                    def upload_video(timeout):
+                        with video.open('rb') as clip:
+                            self.bot.sendVideo(chat_id, clip, supports_streaming=True, timeout_seconds=timeout)
+                    self._retry_upload(upload_video, deadline, recipient=recipient, kind='video')
+                    delivered_at = time.time()
+                    print(f'Telegram video delivered: {len(frames)} frames, {video.stat().st_size} bytes. '
+                          f'recipient={recipient} elapsed_seconds={time.monotonic()-started:.3f}', flush=True)
+                    return delivered_at, failures
+                except Exception as exc:
+                    failures.append('Video upload failed: '+safe_media_error(exc))
+                    print(f'Video upload failed; using snapshot: {safe_media_error(exc)} '
+                          f'recipient={recipient}', flush=True)
+            def upload_photo(timeout):
+                image = io.BytesIO(frames[-1].jpeg)
+                image.name = 'person-alert.jpg'
+                self.bot.sendPhoto(chat_id, image, timeout_seconds=timeout)
+            self._retry_upload(upload_photo, deadline, recipient=recipient, kind='photo')
+            delivered_at = time.time()
+            print(f'[MEDIA] photo delivered recipient={recipient} '
+                  f'elapsed_seconds={time.monotonic()-started:.3f}', flush=True)
+            return delivered_at, failures
+        except Exception as exc:
+            failures.append('Alert delivery failed: '+safe_media_error(exc))
+            print(f'Alert delivery failed: {safe_media_error(exc)} recipient={recipient}', flush=True)
+            return None, failures
+
+    def send_snapshot(self, frames):
+        import queue
         import tempfile
+        import threading
         from pathlib import Path
         from alert_media import encode_alert_video
-        deadline = time.monotonic()+self.config.delivery_timeout_seconds
+        started = time.monotonic()
+        deadline = started+self.config.delivery_timeout_seconds
         # Unique files and immutable JPEG bytes avoid concurrent ALERT.jpg races.
         with tempfile.TemporaryDirectory(prefix='compare-alert-') as directory:
             video = Path(directory) / 'trajectory.mp4'
             failures = []
             delivered = 0
+            last_delivery_at = None
             have_video = False
             if self.config.video_enabled and frames:
                 try:
@@ -106,39 +146,57 @@ class AlertMediaSender:
                     encode_alert_video(frames, video, self.config.playback_fps,
                                        timeout_seconds=max(0, deadline-time.monotonic()))
                     have_video = True
+                    debug_print(f'[MEDIA] encoded frames={len(frames)} bytes={video.stat().st_size} '
+                                f'elapsed_seconds={time.monotonic()-started:.3f}')
                 except Exception as exc:
                     failures.append('Video encoding failed: '+type(exc).__name__)
                     print(f'Video encoding failed; using magnified snapshot: {safe_media_error(exc)}', flush=True)
-            for index, chat_id in enumerate(self.chat_ids):
-                # Reserve a fair share of the remaining total budget for each recipient.
-                now = time.monotonic()
-                recipient_deadline = now+max(0, deadline-now)/(len(self.chat_ids)-index)
-                try:
-                    if have_video:
+            if self.chat_ids:
+                # Encode once; independent uploads share an absolute wall-clock
+                # deadline, not slices of it. Keep files alive until workers end.
+                tasks, completed = queue.Queue(), queue.Queue()
+                for index, chat_id in enumerate(self.chat_ids):
+                    tasks.put((index+1, chat_id))
+
+                def upload_recipients():
+                    while True:
                         try:
-                            def upload_video(timeout):
-                                with video.open('rb') as clip:
-                                    self.bot.sendVideo(chat_id, clip, supports_streaming=True, timeout_seconds=timeout)
-                            self._retry_upload(upload_video, recipient_deadline)
-                            delivered += 1
-                            print(f'Telegram video delivered: {len(frames)} frames, {video.stat().st_size} bytes.', flush=True)
-                            continue
+                            recipient, chat_id = tasks.get_nowait()
+                        except queue.Empty:
+                            return
+                        try:
+                            result = self._send_recipient(chat_id, recipient, frames,
+                                                          video if have_video else None, deadline, started)
                         except Exception as exc:
-                            failures.append('Video upload failed: '+safe_media_error(exc))
-                            print(f'Video upload failed; using snapshot: {safe_media_error(exc)}', flush=True)
-                    def upload_photo(timeout):
-                        image = io.BytesIO(frames[-1].jpeg)
-                        image.name = 'person-alert.jpg'
-                        self.bot.sendPhoto(chat_id, image, timeout_seconds=timeout)
-                    self._retry_upload(upload_photo, recipient_deadline)
-                    delivered += 1
-                    print('[MEDIA] photo delivered', flush=True)
-                except Exception as exc:
-                    failures.append('Alert delivery failed: '+safe_media_error(exc))
-                    print(f'Alert delivery failed: {safe_media_error(exc)}', flush=True)
+                            result = None, ['Recipient worker failed: '+type(exc).__name__]
+                        completed.put(result)
+
+                # Match the existing daemon media worker's shutdown behavior.
+                # ThreadPoolExecutor would join at interpreter exit and hold up
+                # service restarts while an upload retried its remaining budget.
+                workers = [threading.Thread(target=upload_recipients, daemon=True,
+                                            name=f'telegram-recipient-{index+1}')
+                           for index in range(min(4, len(self.chat_ids)))]
+                try:
+                    for worker in workers:
+                        worker.start()
+                    for _ in self.chat_ids:
+                        delivered_at, recipient_failures = completed.get()
+                        failures.extend(recipient_failures)
+                        if delivered_at is not None:
+                            delivered += 1
+                            last_delivery_at = max(last_delivery_at or delivered_at, delivered_at)
+                            # A fast recipient's success is visible immediately,
+                            # even while another recipient is retrying.
+                            self._health(last_delivery_at=last_delivery_at,
+                                         last_delivery_recipients=delivered, last_clip_frames=len(frames))
+                finally:
+                    for worker in workers:
+                        if worker.ident is not None:
+                            worker.join()
 
             status = {'media_error': '; '.join(sorted(set(failures))) or None,
                       'last_delivery_recipients': delivered, 'last_clip_frames': len(frames)}
             if delivered:
-                status['last_delivery_at'] = time.time()
+                status['last_delivery_at'] = last_delivery_at
             self._health(**status)
