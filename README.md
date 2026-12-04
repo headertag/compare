@@ -127,6 +127,24 @@ To monitor the live feed from a laptop, phone, or tablet on the same local netwo
 - **Live Stream:** Open `http://<jetson-ip>:8080/` in any browser.
 - **Direct Snapshot:** `http://<jetson-ip>:8080/preview.jpg`
 
+The browser preview fits the full window without cropping camera panes. Its
+top-right translucent menu contains source details, the snapshot link, connection
+status, and a manual reconnect button.
+
+The page requests the next available encoded frame and confirms it has decoded
+successfully before displaying it. Frame IDs and a server-session identity prevent
+old frames or a restarted service from confusing recovery. A broken request times
+out and retries with bounded exponential backoff, while the last good image stays
+visible. Returning to the tab or restoring connectivity wakes recovery immediately;
+the page itself is never periodically reloaded.
+
+If processing has not published a new frame for 10 seconds, the page shows a stale
+preview warning instead of indicating a live feed. This tracks preview publication,
+not motion in individual camera tiles: a frozen NVR tile can still appear inside
+newly processed frames, so the existing camera-health checks remain relevant.
+Direct MJPEG clients can continue to use `/stream` or `/video_feed`; snapshot links
+remain available separately.
+
 ### 3. Web Dashboard (Alternative)
 
 To run the legacy web dashboard with background segmentation:

@@ -1,10 +1,13 @@
 import threading
 import time
 import os
+import uuid
 import cv2
+from pathlib import Path
 from alert_media import draw_confirmed_panes
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+from urllib.parse import parse_qs, urlsplit
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
@@ -21,7 +24,9 @@ class PreviewBroadcaster:
         self.latest_jpeg = None
         self.latest_frame = None
         self.last_update_time = 0
+        self.last_update_monotonic = None
         self.frame_id = 0
+        self.session_id = uuid.uuid4().hex
         self.shm_path = "/dev/shm/preview.jpg"
         self.local_path = "preview.jpg"
 
@@ -100,6 +105,7 @@ class PreviewBroadcaster:
                 self.latest_jpeg = jpeg_bytes
                 self.latest_frame = preview_img
                 self.last_update_time = time.time()
+                self.last_update_monotonic = time.monotonic()
                 self.frame_id += 1
                 self.condition.notify_all()
 
@@ -119,12 +125,27 @@ class PreviewBroadcaster:
             return self.latest_jpeg
 
     def get_jpeg_wait(self, last_seen_id=None, timeout=2.0):
-        """Wait for a new frame or timeout. Returns (jpeg_bytes, current_frame_id)."""
+        """Wait for new bytes; a timeout must not replay an old frame as fresh."""
         with self.condition:
-            if last_seen_id is None or self.frame_id != last_seen_id:
-                return self.latest_jpeg, self.frame_id
-            self.condition.wait(timeout=timeout)
-            return self.latest_jpeg, self.frame_id
+            ready = self.condition.wait_for(
+                lambda: self.latest_jpeg is not None and
+                (last_seen_id is None or self.frame_id != last_seen_id), timeout)
+            return (self.latest_jpeg if ready else None), self.frame_id
+
+    def get_preview_frame(self, last_session=None, last_frame_id=None, timeout=2.0):
+        """Atomically return new JPEG bytes and their identity/freshness metadata.
+
+        Waiting releases the condition lock, so a slow browser cannot hold up
+        inference. New sessions resynchronize clients after a service restart.
+        """
+        with self.condition:
+            ready = self.condition.wait_for(
+                lambda: self.latest_jpeg is not None and
+                (last_session != self.session_id or last_frame_id != self.frame_id), timeout)
+            age = (None if self.last_update_monotonic is None else
+                   max(0, round((time.monotonic()-self.last_update_monotonic)*1000)))
+            metadata = {'session_id': self.session_id, 'frame_id': self.frame_id, 'age_ms': age}
+            return (self.latest_jpeg if ready else None), metadata
 
 _broadcaster = PreviewBroadcaster()
 
@@ -134,6 +155,8 @@ def get_broadcaster():
 class StreamingHandler(BaseHTTPRequestHandler):
     """HTTP handler serving MJPEG streams and snapshot JPEGs."""
     timeout = 10
+    preview_wait_seconds = 2.0
+    stream_idle_seconds = 10.0
 
     def log_message(self, format, *args):
         # Suppress standard HTTP request logging
@@ -146,8 +169,10 @@ class StreamingHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         broadcaster = get_broadcaster()
+        target = urlsplit(self.path)
+        path = target.path
 
-        if self.path in ('/', '/index.html'):
+        if path in ('/', '/index.html'):
             html = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -198,7 +223,8 @@ class StreamingHandler(BaseHTTPRequestHandler):
             color: #fff;
         }
         .monitor-menu summary::-webkit-details-marker { display: none; }
-        .monitor-menu summary:focus-visible, .menu-panel a:focus-visible {
+        .monitor-menu summary:focus-visible, .menu-panel a:focus-visible,
+        .menu-panel button:focus-visible {
             outline: 2px solid #79c0ff;
             outline-offset: 3px;
         }
@@ -218,20 +244,45 @@ class StreamingHandler(BaseHTTPRequestHandler):
         .menu-panel h1 { font-size: 1rem; line-height: 1.4; margin-bottom: 12px; }
         .menu-panel p + p { margin-top: 8px; }
         .menu-panel a { color: #a5d6ff; text-underline-offset: 3px; }
+        .menu-panel button {
+            margin-top: 12px;
+            padding: 8px 12px;
+            color: inherit;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.25);
+            border-radius: 6px;
+            font: inherit;
+            cursor: pointer;
+        }
+        .connection-notice {
+            position: fixed;
+            bottom: max(12px, env(safe-area-inset-bottom));
+            left: max(12px, env(safe-area-inset-left));
+            max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+            padding: 10px 14px;
+            color: #ffe3a0;
+            background: rgba(15, 17, 23, 0.75);
+            border: 1px solid rgba(255, 227, 160, 0.3);
+            border-radius: 8px;
+            font-size: 0.875rem;
+        }
         .live-dot {
             width: 8px;
             height: 8px;
             margin-right: 6px;
             border-radius: 50%;
-            background: #3fb950;
+            background: #d29922;
             display: inline-block;
         }
+        .live-dot[data-state="live"] { background: #3fb950; }
+        .live-dot[data-state="offline"], .live-dot[data-state="paused"] { background: #8b949e; }
     </style>
 </head>
 <body>
     <main class="monitor" aria-label="Camera monitor">
-        <img class="stream" src="/stream" alt="Live Camera Preview">
+        <img class="stream" alt="Live Camera Preview">
     </main>
+    <div id="preview-notice" class="connection-notice" role="status" aria-live="polite">Connecting to camera preview…</div>
     <details class="monitor-menu">
         <summary aria-label="Camera information" title="Camera information">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -240,9 +291,11 @@ class StreamingHandler(BaseHTTPRequestHandler):
         </summary>
         <section class="menu-panel" aria-label="Camera information">
             <h1><span class="live-dot" aria-hidden="true"></span>Camera Object Detection Monitor</h1>
+            <p id="preview-state" role="status" aria-live="polite">Connecting to camera preview…</p>
             <p>Source: <code>/dev/video0</code> &bull; Feed: <a href="/stream" target="_blank" rel="noopener">/stream</a></p>
             <p>Direct snapshot available at <a href="/preview.jpg" target="_blank" rel="noopener">/preview.jpg</a></p>
             <p>Jetson Orin Nano</p>
+            <button id="preview-reconnect" type="button">Reconnect preview</button>
         </section>
     </details>
     <script>
@@ -257,15 +310,60 @@ class StreamingHandler(BaseHTTPRequestHandler):
             }
         });
     </script>
+    <script src="/preview.js" defer></script>
 </body>
 </html>"""
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(html.encode('utf-8'))))
+            self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(html.encode('utf-8'))
 
-        elif self.path in ('/stream', '/video_feed'):
+        elif path == '/preview.js':
+            data = Path(__file__).with_name('preview.js').read_bytes()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/javascript; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(data)
+
+        elif path == '/preview-frame':
+            try:
+                query = parse_qs(target.query, keep_blank_values=True, max_num_fields=4)
+                after = query.get('after', [None])
+                session = query.get('session', [None])
+                if len(after) != 1 or len(session) != 1:
+                    raise ValueError('Repeated cursor fields')
+                after, session = after[0], session[0]
+                if after is not None and (not after.isascii() or not after.isdigit() or len(after) > 20):
+                    raise ValueError('Invalid frame cursor')
+                if session is not None and len(session) > 64:
+                    raise ValueError('Invalid session cursor')
+                after = None if after is None else int(after)
+            except ValueError:
+                self.send_error(400, 'Invalid preview cursor')
+                return
+            frame, metadata = broadcaster.get_preview_frame(
+                session, after, timeout=self.preview_wait_seconds)
+            try:
+                self.send_response(200 if frame is not None else 204)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Preview-Session', metadata['session_id'])
+                self.send_header('X-Frame-Id', str(metadata['frame_id']))
+                if metadata['age_ms'] is not None:
+                    self.send_header('X-Frame-Age-Ms', str(metadata['age_ms']))
+                if frame is not None:
+                    self.send_header('Content-Type', 'image/jpeg')
+                    self.send_header('Content-Length', str(len(frame)))
+                self.end_headers()
+                if frame is not None:
+                    self.wfile.write(frame)
+            except (OSError, ConnectionError):
+                pass  # Browser cancelled a long poll or went offline.
+
+        elif path in ('/stream', '/video_feed'):
             self.send_response(200)
             self.send_header('Age', '0')
             self.send_header('Cache-Control', 'no-cache, private')
@@ -274,9 +372,11 @@ class StreamingHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
             current_id = None
+            last_sent = time.monotonic()
             try:
                 while True:
-                    frame, current_id = broadcaster.get_jpeg_wait(last_seen_id=current_id, timeout=2.0)
+                    frame, current_id = broadcaster.get_jpeg_wait(
+                        last_seen_id=current_id, timeout=min(2.0, self.stream_idle_seconds))
                     if frame is not None:
                         self.wfile.write(b'--FRAME\r\n')
                         self.send_header('Content-Type', 'image/jpeg')
@@ -284,22 +384,27 @@ class StreamingHandler(BaseHTTPRequestHandler):
                         self.end_headers()
                         self.wfile.write(frame)
                         self.wfile.write(b'\r\n')
-            except (OSError, ConnectionError, Exception):
+                        self.wfile.flush()
+                        last_sent = time.monotonic()
+                    elif time.monotonic()-last_sent >= self.stream_idle_seconds:
+                        self.wfile.write(b'--FRAME--\r\n')
+                        break
+            except (OSError, ConnectionError):
                 pass
 
-        elif self.path in ('/preview.jpg', '/latest.jpg', '/snapshot.jpg'):
+        elif path in ('/preview.jpg', '/latest.jpg', '/snapshot.jpg'):
             frame = broadcaster.get_jpeg()
             if frame is not None:
                 self.send_response(200)
                 self.send_header('Content-Type', 'image/jpeg')
                 self.send_header('Content-Length', str(len(frame)))
-                self.send_header('Cache-Control', 'no-cache')
+                self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
                 self.wfile.write(frame)
             else:
                 self.send_error(404, "No frame available yet")
 
-        elif self.path == '/alert.jpg':
+        elif path == '/alert.jpg':
             if os.path.exists("ALERT.jpg"):
                 with open("ALERT.jpg", "rb") as f:
                     data = f.read()
