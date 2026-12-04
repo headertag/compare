@@ -131,6 +131,11 @@ The browser preview fits the full window without cropping camera panes. Its
 top-right translucent menu contains source details, the snapshot link, connection
 status, and a manual reconnect button.
 
+Click or tap a camera tile to enlarge that pane to the browser window. Click or
+tap it again (or press Escape) to return to all cameras. The selected pane stays
+live while enlarged, keeps its aspect ratio when the window resizes or a phone
+rotates, and uses the configured `tracking.rows` and `tracking.columns` layout.
+
 The page requests the next available encoded frame and confirms it has decoded
 successfully before displaying it. Frame IDs and a server-session identity prevent
 old frames or a restarted service from confusing recovery. A broken request times

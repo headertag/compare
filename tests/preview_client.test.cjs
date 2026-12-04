@@ -1,14 +1,14 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {PreviewClient} = require('../preview.js');
+const {PreviewClient, paneGeometry} = require('../preview.js');
 const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return {promise, resolve, reject}; };
 class Events {
     constructor() { this.handlers = new Map(); }
     addEventListener(type, fn) { if (!this.handlers.has(type)) this.handlers.set(type, new Set()); this.handlers.get(type).add(fn); }
     removeEventListener(type, fn) { this.handlers.get(type)?.delete(fn); }
-    emit(type) { for (const fn of [...(this.handlers.get(type) || [])]) fn({type}); }
+    emit(type, details = {}) { for (const fn of [...(this.handlers.get(type) || [])]) fn({type, ...details}); }
 }
 class Clock {
     constructor() { this.now = 0; this.serial = 0; this.pending = new Map(); }
@@ -32,13 +32,30 @@ class Clock {
 function response(id = 1, age = 0, session = 'session-a', status = 200, extra = {}) {
     const values = {'x-frame-id': String(id), 'x-preview-session': session, 'content-type': 'image/jpeg'};
     if (age !== null) values['x-frame-age-ms'] = String(age);
+    if (extra.grid) {
+        values['x-grid-rows'] = String(extra.grid[0]);
+        values['x-grid-columns'] = String(extra.grid[1]);
+    }
     return {status, headers: {get: key => values[key.toLowerCase()] ?? null}, blob: () => Promise.resolve({size: 10}), ...extra};
 }
-function harness() {
+function harness({withZoom = false} = {}) {
     const clock = new Clock(), doc = new Events(), win = new Events();
-    const image = {src: '', removeAttribute(key) { if (key === 'src') this.src = ''; }};
+    const image = {src: '', style: {}, removeAttribute(key) { if (key === 'src') this.src = ''; }};
     const state = {textContent: ''}, notice = {hidden: true, dataset: {}}, dot = {dataset: {}}, button = new Events();
     const nodes = {'img.stream': image, '#preview-state': state, '#preview-notice': notice, '#preview-reconnect': button, '.live-dot': dot};
+    class Element extends Events {
+        constructor() { super(); this.style = {}; this.dataset = {}; this.children = []; this.attributes = {}; }
+        setAttribute(key, value) { this.attributes[key] = value; }
+        replaceChildren(...children) { this.children = children; }
+        appendChild(child) { this.children.push(child); }
+        focus() { doc.activeElement = this; }
+    }
+    const monitorSize = {width: 1280, height: 800};
+    if (withZoom) {
+        for (const selector of ['main.monitor', '#preview-viewport', '#pane-controls', '#preview-zoom-label']) nodes[selector] = new Element();
+        nodes['main.monitor'].getBoundingClientRect = () => monitorSize;
+        doc.createElement = () => new Element();
+    }
     doc.hidden = false; doc.querySelector = name => nodes[name];
     win.document = doc; win.navigator = {onLine: true};
     const URLs = {serial: 0, active: new Set(), revoked: [], createObjectURL() { const url = `blob:fixture-${++this.serial}`; this.active.add(url); return url; }, revokeObjectURL(url) { this.active.delete(url); this.revoked.push(url); }};
@@ -61,7 +78,7 @@ function harness() {
     };
     const client = new PreviewClient({window: win, document: doc, image, fetch, Image, URL: URLs,
                                       AbortController, now: () => clock.now, random: () => .5, timers: clock});
-    return {clock, doc, win, image, state, notice, dot, button, URLs, requests, client, decoded, decodePlans,
+    return {clock, doc, win, image, state, notice, dot, button, URLs, requests, client, decoded, decodePlans, nodes, monitorSize,
             maxActive: () => maxActive, latest: () => requests.at(-1)};
 }
 async function initialFrame(h, id = 1, age = 0) {
@@ -249,4 +266,95 @@ test('network delays alone never claim camera processing has stalled', async () 
     await h.clock.advance(2100);
     assert.equal(h.dot.dataset.state, 'stale'); assert.match(h.notice.textContent, /connection is delayed/);
     assert.doesNotMatch(h.notice.textContent, /Camera processing/); h.client.destroy();
+});
+
+test('pane geometry contains the whole tile in portrait and landscape without losing edge pixels', () => {
+    for (const [availableWidth, availableHeight] of [[390, 844], [1440, 900], [844, 390]]) {
+        for (let index = 0; index < 16; index++) {
+            const geometry = paneGeometry(1921, 1081, 4, 4, index, availableWidth, availableHeight);
+            const {bounds, viewport, image, scale} = geometry;
+            assert.ok(viewport.width <= availableWidth + 1e-9);
+            assert.ok(viewport.height <= availableHeight + 1e-9);
+            assert.ok(Math.abs(viewport.width - availableWidth) < 1e-9 || Math.abs(viewport.height - availableHeight) < 1e-9);
+            assert.equal(image.left + bounds.left * scale, 0);
+            assert.equal(image.top + bounds.top * scale, 0);
+            assert.ok(Math.abs(viewport.width / viewport.height - bounds.width / bounds.height) < 1e-9);
+        }
+        const last = paneGeometry(1921, 1081, 4, 4, 15, availableWidth, availableHeight);
+        assert.deepEqual(last.bounds, {left: 1440, top: 810, width: 481, height: 271});
+        assert.ok(Math.abs(last.image.left + last.image.width - last.viewport.width) < 1e-9);
+        assert.ok(Math.abs(last.image.top + last.image.height - last.viewport.height) < 1e-9);
+    }
+    assert.deepEqual(paneGeometry(1920, 1080, 4, 4, null, 390, 844).viewport, {width: 390, height: 219.375});
+});
+
+test('tile buttons zoom and return, resize contains the tile, and Escape respects the menu', async () => {
+    const h = harness({withZoom: true}); h.client.start();
+    h.latest().resolve(response(1, 0, 'session-a', 200, {grid: [4, 4]})); await settle();
+    const zoom = h.client.zoom;
+    assert.equal(zoom.buttons.length, 16);
+    assert.equal(h.nodes['#preview-viewport'].style.height, '720px');
+    zoom.buttons[10].emit('click');
+    assert.equal(zoom.selected, 10); assert.equal(zoom.buttons.length, 1);
+    assert.equal(zoom.buttons[0].attributes['aria-label'], 'Show all camera panes');
+    assert.equal(h.image.style.left, '-2560px');
+    assert.equal(h.image.style.top, '-1440px');
+    assert.equal(h.nodes['#preview-zoom-label'].hidden, false);
+    h.monitorSize.width = 390; h.monitorSize.height = 844; h.win.emit('resize');
+    assert.equal(h.nodes['#preview-viewport'].style.width, '390px');
+    assert.equal(h.nodes['#preview-viewport'].style.height, '219.375px');
+    assert.equal(h.image.style.left, '-780px');
+    h.doc.emit('keydown', {key: 'Escape', defaultPrevented: true});
+    assert.equal(zoom.selected, 10);
+    h.doc.emit('keydown', {key: 'Escape', preventDefault() {}});
+    assert.equal(zoom.selected, null); assert.equal(zoom.buttons.length, 16);
+    assert.equal(h.doc.activeElement, zoom.buttons[10]);
+    zoom.buttons[2].emit('click'); zoom.buttons[0].emit('click');
+    assert.equal(zoom.selected, null); assert.equal(h.doc.activeElement, zoom.buttons[2]);
+    h.client.destroy();
+});
+
+test('decoded grid and dimensions stay atomic with displayed frames and survive reconnects', async () => {
+    const h = harness({withZoom: true}); h.client.start();
+    h.latest().resolve(response(1, 0, 'session-a', 200, {grid: [4, 4]})); await settle();
+    const zoom = h.client.zoom; zoom.buttons[10].emit('click');
+    const selectedButton = zoom.buttons[0], oldImage = h.image.src;
+    await h.clock.advance(30);
+    h.decodePlans.push(() => Promise.reject(new Error('bad JPEG')));
+    h.latest().resolve(response(2, 0, 'session-a', 200, {grid: [2, 2]})); await settle();
+    assert.equal(zoom.selected, 10); assert.equal(zoom.frame.rows, 4); assert.equal(h.image.src, oldImage);
+    await h.clock.advance(1000);
+    h.latest().resolve(response(0, null, 'session-b', 204, {grid: [2, 2]})); await settle();
+    assert.equal(zoom.selected, 10); assert.equal(zoom.frame.rows, 4);
+    await h.clock.advance(250);
+    h.decodePlans.push(() => {
+        h.decoded.at(-1).naturalWidth = 1280; h.decoded.at(-1).naturalHeight = 720;
+        return Promise.resolve();
+    });
+    h.latest().resolve(response(1, 0, 'session-b', 200, {grid: [4, 4]})); await settle();
+    assert.equal(zoom.selected, 10); assert.equal(zoom.frame.width, 1280);
+    assert.equal(zoom.buttons[0], selectedButton); assert.notEqual(h.image.src, oldImage);
+    assert.equal(h.image.style.left, '-2560px');
+    h.button.emit('click'); await settle();
+    h.latest().resolve(response(2, 0, 'session-b', 200, {grid: [4, 4]})); await settle();
+    assert.equal(zoom.selected, 10); assert.equal(zoom.buttons[0], selectedButton);
+    await h.clock.advance(30);
+    h.latest().resolve(response(3, 0, 'session-b', 200, {grid: [2, 2]})); await settle();
+    assert.equal(zoom.selected, null); assert.equal(zoom.buttons.length, 4);
+    assert.equal(h.nodes['#preview-zoom-label'].hidden, true);
+    assert.equal(h.maxActive(), 1); h.client.destroy();
+});
+
+test('missing grid metadata uses one pane, malformed grid never replaces the current image', async () => {
+    const h = harness({withZoom: true}); await initialFrame(h);
+    assert.deepEqual(h.client.zoom.frame, {width: 1920, height: 1080, rows: 1, columns: 1});
+    assert.equal(h.client.zoom.buttons.length, 0);
+    const old = h.image.src;
+    for (const grid of [[0, 4], [4, -1], [1000, 1000], [1081, 1]]) {
+        h.button.emit('click'); await settle();
+        h.latest().resolve(response(2, 0, 'session-a', 200, {grid})); await settle();
+        assert.equal(h.image.src, old); assert.equal(h.client.cursor, 1);
+        assert.equal(h.client.zoom.frame.rows, 1);
+    }
+    h.client.destroy();
 });

@@ -27,11 +27,16 @@ class PreviewBroadcaster:
         self.last_update_monotonic = None
         self.frame_id = 0
         self.session_id = uuid.uuid4().hex
+        self.grid_shape = (1, 1)
         self.shm_path = "/dev/shm/preview.jpg"
         self.local_path = "preview.jpg"
 
-    def update_frame(self, frame, results=None, threshold=2.3, multi_box=None, status_text="Monitoring", target_width=1920, model_colors=None, confirmed_panes=()):
+    def update_frame(self, frame, results=None, threshold=2.3, multi_box=None, status_text="Monitoring", target_width=1920, model_colors=None, confirmed_panes=(), grid_shape=(1, 1)):
         """Update current frame, draw candidate bounding boxes, and encode lightweight preview JPEG."""
+        rows, columns = grid_shape
+        if any(isinstance(value, bool) or not isinstance(value, int) or value < 1
+               for value in (rows, columns)):
+            raise ValueError('Preview grid rows and columns must be positive integers')
         orig_h, orig_w = frame.shape[:2]
 
         # Decouple preview resolution from 2K inference resolution for fast, low-latency streaming
@@ -106,6 +111,7 @@ class PreviewBroadcaster:
                 self.latest_frame = preview_img
                 self.last_update_time = time.time()
                 self.last_update_monotonic = time.monotonic()
+                self.grid_shape = (rows, columns)
                 self.frame_id += 1
                 self.condition.notify_all()
 
@@ -144,7 +150,8 @@ class PreviewBroadcaster:
                 (last_session != self.session_id or last_frame_id != self.frame_id), timeout)
             age = (None if self.last_update_monotonic is None else
                    max(0, round((time.monotonic()-self.last_update_monotonic)*1000)))
-            metadata = {'session_id': self.session_id, 'frame_id': self.frame_id, 'age_ms': age}
+            metadata = {'session_id': self.session_id, 'frame_id': self.frame_id, 'age_ms': age,
+                        'rows': self.grid_shape[0], 'columns': self.grid_shape[1]}
             return (self.latest_jpeg if ready else None), metadata
 
 _broadcaster = PreviewBroadcaster()
@@ -193,12 +200,48 @@ class StreamingHandler(BaseHTTPRequestHandler):
             width: 100%;
             height: 100vh;
             height: 100dvh;
+            display: grid;
+            place-items: center;
+        }
+        .preview-viewport {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
         }
         img.stream {
             width: 100%;
             height: 100%;
             object-fit: contain;
             display: block;
+        }
+        .pane-controls {
+            position: absolute;
+            inset: 0;
+        }
+        .pane-controls button {
+            position: absolute;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            cursor: zoom-in;
+            touch-action: manipulation;
+        }
+        .pane-controls button:focus-visible {
+            outline: 3px solid #79c0ff;
+            outline-offset: -3px;
+        }
+        .preview-viewport[data-zoomed="true"] .pane-controls button { cursor: zoom-out; }
+        .zoom-label {
+            position: fixed;
+            top: max(12px, env(safe-area-inset-top));
+            left: max(12px, env(safe-area-inset-left));
+            max-width: calc(100vw - 80px - env(safe-area-inset-left) - env(safe-area-inset-right));
+            padding: 8px 12px;
+            border-radius: 8px;
+            background: rgba(15, 17, 23, 0.5);
+            font-size: 0.875rem;
+            pointer-events: none;
         }
         .monitor-menu {
             position: fixed;
@@ -280,8 +323,12 @@ class StreamingHandler(BaseHTTPRequestHandler):
 </head>
 <body>
     <main class="monitor" aria-label="Camera monitor">
-        <img class="stream" alt="Live Camera Preview">
+        <div id="preview-viewport" class="preview-viewport">
+            <img class="stream" alt="Live Camera Preview" draggable="false">
+            <div id="pane-controls" class="pane-controls"></div>
+        </div>
     </main>
+    <div id="preview-zoom-label" class="zoom-label" role="status" aria-live="polite" hidden></div>
     <div id="preview-notice" class="connection-notice" role="status" aria-live="polite">Connecting to camera preview…</div>
     <details class="monitor-menu">
         <summary aria-label="Camera information" title="Camera information">
@@ -305,6 +352,7 @@ class StreamingHandler(BaseHTTPRequestHandler):
         });
         document.addEventListener('keydown', (event) => {
             if (event.key === 'Escape' && menu.open) {
+                event.preventDefault();
                 menu.open = false;
                 menu.querySelector('summary').focus();
             }
@@ -352,6 +400,8 @@ class StreamingHandler(BaseHTTPRequestHandler):
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('X-Preview-Session', metadata['session_id'])
                 self.send_header('X-Frame-Id', str(metadata['frame_id']))
+                self.send_header('X-Grid-Rows', str(metadata['rows']))
+                self.send_header('X-Grid-Columns', str(metadata['columns']))
                 if metadata['age_ms'] is not None:
                     self.send_header('X-Frame-Age-Ms', str(metadata['age_ms']))
                 if frame is not None:

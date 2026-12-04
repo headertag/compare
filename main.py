@@ -108,7 +108,8 @@ def main(frame_callback=None):
             jpeg = broadcaster.update_frame(
                 display, results=results, threshold=ALERT_SENSITIVITY_THRESHOLD,
                 multi_box=multi_box, model_colors=pipeline.get_model_colors(),
-                confirmed_panes=pipeline.get_confirmed_panes())
+                confirmed_panes=pipeline.get_confirmed_panes(),
+                grid_shape=(pipeline.tracking_config.rows, pipeline.tracking_config.columns))
             source = (pipeline.stream_generation, img.shape[:2])
             dispatcher.set_source(source)
             # Retain prequalification observations; selection below restricts the

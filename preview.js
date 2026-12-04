@@ -41,7 +41,131 @@
         const id = integerHeader(response.headers, 'X-Frame-Id');
         const age = integerHeader(response.headers, 'X-Frame-Age-Ms', id === 0);
         if (response.status === 200 && (id === 0 || age === null)) throw new Error('Missing preview frame');
-        return {session, id, age};
+        const rows = response.status === 200 ? integerHeader(response.headers, 'X-Grid-Rows', true) ?? 1 : 1;
+        const columns = response.status === 200 ? integerHeader(response.headers, 'X-Grid-Columns', true) ?? 1 : 1;
+        if (rows < 1 || columns < 1 || rows * columns > 4096) throw new Error('Invalid preview grid');
+        return {session, id, age, rows, columns};
+    }
+
+    // Use the same integer boundaries as the detector, including uneven edge
+    // pixels. The viewport contains the whole selected pane without stretching.
+    function paneGeometry(width, height, rows, columns, selected, availableWidth, availableHeight) {
+        const row = selected === null ? 0 : Math.floor(selected / columns);
+        const column = selected === null ? 0 : selected % columns;
+        const left = selected === null ? 0 : Math.floor(column * width / columns);
+        const top = selected === null ? 0 : Math.floor(row * height / rows);
+        const right = selected === null ? width : Math.floor((column + 1) * width / columns);
+        const bottom = selected === null ? height : Math.floor((row + 1) * height / rows);
+        const scale = Math.min(availableWidth / (right - left), availableHeight / (bottom - top));
+        return {
+            bounds: {left, top, width: right - left, height: bottom - top}, scale,
+            viewport: {width: (right - left) * scale, height: (bottom - top) * scale},
+            image: {left: -left * scale, top: -top * scale, width: width * scale, height: height * scale}
+        };
+    }
+
+    class PreviewZoom {
+        constructor(options = {}) {
+            this.window = options.window || window;
+            this.document = options.document || this.window.document;
+            this.image = options.image || this.document.querySelector('img.stream');
+            this.viewport = this.document.querySelector('#preview-viewport');
+            this.controls = this.document.querySelector('#pane-controls');
+            this.monitor = this.document.querySelector('main.monitor');
+            this.label = this.document.querySelector('#preview-zoom-label');
+            this.selected = null;
+            this.frame = null;
+            this.buttons = [];
+            this.listeners = [];
+            this.enabled = !!(this.viewport && this.controls && this.monitor);
+            if (!this.enabled) return;
+            this._listen(this.window, 'resize', () => this.layout());
+            if (this.window.visualViewport) this._listen(this.window.visualViewport, 'resize', () => this.layout());
+            this._listen(this.document, 'keydown', event => {
+                if (event.key !== 'Escape' || event.defaultPrevented || this.selected === null) return;
+                if (this.document.querySelector('.monitor-menu[open]')) return;
+                event.preventDefault();
+                this.select(null, true);
+            });
+            if (this.window.ResizeObserver) {
+                this.observer = new this.window.ResizeObserver(() => this.layout());
+                this.observer.observe(this.monitor);
+            }
+        }
+        _listen(target, event, handler) {
+            target.addEventListener(event, handler);
+            this.listeners.push(() => target.removeEventListener(event, handler));
+        }
+        update(width, height, rows, columns) {
+            if (!this.enabled) return;
+            const changed = !this.frame || this.frame.rows !== rows || this.frame.columns !== columns;
+            this.frame = {width, height, rows, columns};
+            if (changed) {
+                this.selected = null;
+                this._buttons();
+            }
+            this.layout();
+        }
+        select(index, focus = false) {
+            if (!this.frame || !this.enabled) return;
+            const count = this.frame.rows * this.frame.columns;
+            if (index !== null && (!Number.isInteger(index) || index < 0 || index >= count || count === 1)) return;
+            if (index === this.selected) return;
+            const previous = this.selected;
+            this.selected = index;
+            this._buttons();
+            this.layout();
+            if (focus) this.buttons[index === null ? previous : 0]?.focus({preventScroll: true});
+        }
+        _buttons() {
+            const {rows, columns} = this.frame;
+            this.controls.replaceChildren();
+            this.buttons = [];
+            const zoomed = this.selected !== null;
+            this.viewport.dataset.zoomed = String(zoomed);
+            if (this.label) {
+                this.label.hidden = !zoomed;
+                const text = zoomed ? `Pane ${this.selected + 1} · Tap to show all cameras` : '';
+                if (this.label.textContent !== text) this.label.textContent = text;
+            }
+            if (rows * columns === 1) return;
+            const count = zoomed ? 1 : rows * columns;
+            for (let index = 0; index < count; index++) {
+                const button = this.document.createElement('button');
+                button.type = 'button';
+                const row = Math.floor(index / columns), column = index % columns;
+                button.setAttribute('aria-label', zoomed ? 'Show all camera panes'
+                    : `Zoom camera pane ${index + 1}, row ${row + 1}, column ${column + 1}`);
+                button.addEventListener('click', () => this.select(zoomed ? null : index, true));
+                this.controls.appendChild(button);
+                this.buttons.push(button);
+            }
+        }
+        layout() {
+            if (!this.enabled || !this.frame) return;
+            const available = this.monitor.getBoundingClientRect();
+            if (!(available.width > 0 && available.height > 0)) return;
+            const {width, height, rows, columns} = this.frame;
+            const geometry = paneGeometry(width, height, rows, columns, this.selected, available.width, available.height);
+            this.viewport.style.width = `${geometry.viewport.width}px`;
+            this.viewport.style.height = `${geometry.viewport.height}px`;
+            this.image.style.position = 'absolute';
+            for (const [key, value] of Object.entries(geometry.image)) this.image.style[key] = `${value}px`;
+            this.buttons.forEach((button, index) => {
+                let bounds = {left: 0, top: 0, width, height};
+                if (this.selected === null) bounds = paneGeometry(width, height, rows, columns, index, width, height).bounds;
+                button.style.left = this.selected === null ? `${bounds.left / width * 100}%` : '0';
+                button.style.top = this.selected === null ? `${bounds.top / height * 100}%` : '0';
+                button.style.width = this.selected === null ? `${bounds.width / width * 100}%` : '100%';
+                button.style.height = this.selected === null ? `${bounds.height / height * 100}%` : '100%';
+            });
+        }
+        destroy() {
+            this.listeners.forEach(remove => remove());
+            this.listeners = [];
+            if (this.observer) this.observer.disconnect();
+            if (this.enabled) this.controls.replaceChildren();
+        }
     }
 
     class PreviewClient {
@@ -80,6 +204,7 @@
             this.watchdog = null;
             this.waitCancel = null;
             this.listeners = [];
+            this.zoom = options.zoom || new PreviewZoom({window: this.window, document: this.document, image: this.image});
             this._listen(this.document, 'visibilitychange', () => this._resume());
             this._listen(this.window, 'online', () => this._resume());
             this._listen(this.window, 'offline', () => this._resume());
@@ -122,7 +247,7 @@
             this.cursor = 0;
             this.image.removeAttribute('src');
         }
-        destroy() { this.stop(); this.listeners.forEach(remove => remove()); this.listeners = []; }
+        destroy() { this.stop(); this.listeners.forEach(remove => remove()); this.listeners = []; this.zoom.destroy(); }
         _valid(generation) { return this.wanted && generation === this.generation; }
         _pump() {
             if (this.task || !this.wanted) return;
@@ -214,7 +339,9 @@
                 await abortable(decoding, controller.signal);
                 if (!this._valid(generation) || controller.signal.aborted) throw abortError();
                 if (!decoded.naturalWidth || !decoded.naturalHeight) throw new Error('Invalid preview image');
+                if (meta.rows > decoded.naturalHeight || meta.columns > decoded.naturalWidth) throw new Error('Invalid preview grid');
                 const previousURL = this.currentURL;
+                this.zoom.update(decoded.naturalWidth, decoded.naturalHeight, meta.rows, meta.columns);
                 this.image.src = candidateURL;
                 this.currentURL = candidateURL;
                 candidateURL = null;
@@ -267,5 +394,5 @@
             if (this.dot) this.dot.dataset.state = state;
         }
     }
-    return {PreviewClient};
+    return {PreviewClient, PreviewZoom, paneGeometry};
 });

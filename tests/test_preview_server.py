@@ -18,8 +18,9 @@ def broadcaster(tmp_path):
     return instance
 
 
-def publish(broadcaster, value=40):
-    return broadcaster.update_frame(np.full((96, 160, 3), value, dtype=np.uint8))
+def publish(broadcaster, value=40, *, grid_shape=(1, 1)):
+    return broadcaster.update_frame(np.full((96, 160, 3), value, dtype=np.uint8),
+                                    grid_shape=grid_shape)
 
 
 @pytest.fixture
@@ -48,9 +49,11 @@ def request(address, path):
         connection.close()
 
 
-def assert_frame_headers(headers, broadcaster, frame_id):
+def assert_frame_headers(headers, broadcaster, frame_id, grid_shape=(1, 1)):
     assert headers['X-Preview-Session'] == broadcaster.session_id
     assert headers['X-Frame-Id'] == str(frame_id)
+    assert headers['X-Grid-Rows'] == str(grid_shape[0])
+    assert headers['X-Grid-Columns'] == str(grid_shape[1])
     assert headers['Cache-Control'] == 'no-store'
 
 
@@ -59,7 +62,27 @@ def test_initial_missing_frame_waits_then_reports_unknown_age(broadcaster):
     jpeg, metadata = broadcaster.get_preview_frame(timeout=.08)
     assert time.monotonic() - started >= .06
     assert jpeg is None
-    assert metadata == {'session_id': broadcaster.session_id, 'frame_id': 0, 'age_ms': None}
+    assert metadata == {'session_id': broadcaster.session_id, 'frame_id': 0,
+                        'age_ms': None, 'rows': 1, 'columns': 1}
+
+
+def test_unspecified_grid_defaults_to_one_pane(broadcaster):
+    frame = np.full((96, 160, 3), 50, dtype=np.uint8)
+    jpeg = broadcaster.update_frame(frame)
+    received, metadata = broadcaster.get_preview_frame(timeout=0)
+    assert received == jpeg
+    assert (metadata['rows'], metadata['columns']) == (1, 1)
+
+
+def test_failed_encoding_keeps_the_previous_jpeg_grid_and_identity(broadcaster, monkeypatch):
+    jpeg = publish(broadcaster, grid_shape=(4, 4))
+    _, before = broadcaster.get_preview_frame(timeout=0)
+    monkeypatch.setattr(streamer.cv2, 'imencode', lambda *args: (False, None))
+    assert publish(broadcaster, 180, grid_shape=(2, 3)) is None
+    received, metadata = broadcaster.get_preview_frame(timeout=0)
+    assert received == jpeg
+    assert metadata['frame_id'] == before['frame_id']
+    assert (metadata['rows'], metadata['columns']) == (4, 4)
 
 
 @pytest.mark.parametrize('existing_frame', [False, True])
@@ -132,43 +155,44 @@ def test_preview_frame_first_request_waits_without_frame(preview_server, broadca
 
 
 def test_preview_frame_sends_new_frame_then_204_without_replaying(preview_server, broadcaster):
-    jpeg = publish(broadcaster)
+    jpeg = publish(broadcaster, grid_shape=(4, 4))
     status, headers, body = request(preview_server, '/preview-frame')
     assert status == 200 and body == jpeg
     assert headers['Content-Type'].split(';')[0] == 'image/jpeg'
     assert int(headers['Content-Length']) == len(jpeg)
-    assert_frame_headers(headers, broadcaster, 1)
+    assert_frame_headers(headers, broadcaster, 1, (4, 4))
     assert int(headers['X-Frame-Age-Ms']) >= 0
     query = urlencode({'session': broadcaster.session_id, 'after': 1})
     status, unchanged, body = request(preview_server, '/preview-frame?' + query)
     assert status == 204 and body == b''
-    assert_frame_headers(unchanged, broadcaster, 1)
+    assert_frame_headers(unchanged, broadcaster, 1, (4, 4))
     assert int(unchanged['X-Frame-Age-Ms']) >= int(headers['X-Frame-Age-Ms'])
-    newer = publish(broadcaster, 180)
+    newer = publish(broadcaster, 180, grid_shape=(2, 3))
     status, headers, body = request(preview_server, '/preview-frame?' + query)
     assert status == 200 and body == newer
-    assert_frame_headers(headers, broadcaster, 2)
+    assert_frame_headers(headers, broadcaster, 2, (2, 3))
 
 
 def test_new_server_session_resynchronizes_even_when_frame_ids_match(
         preview_server, broadcaster, monkeypatch, tmp_path):
-    publish(broadcaster)
+    publish(broadcaster, grid_shape=(4, 4))
     old_session, old_id = broadcaster.session_id, broadcaster.frame_id
     replacement = streamer.PreviewBroadcaster()
     replacement.shm_path = str(tmp_path / 'replacement.jpg')
-    jpeg = publish(replacement, 150)
+    jpeg = publish(replacement, 150, grid_shape=(3, 3))
     assert replacement.frame_id == old_id
     assert replacement.session_id != old_session
     monkeypatch.setattr(streamer, '_broadcaster', replacement)
     query = urlencode({'session': old_session, 'after': old_id})
     status, headers, body = request(preview_server, '/preview-frame?' + query)
     assert status == 200 and body == jpeg
-    assert_frame_headers(headers, replacement, old_id)
+    assert_frame_headers(headers, replacement, old_id, (3, 3))
 
 
 def test_http_metadata_and_jpeg_remain_paired_during_concurrent_updates(
         preview_server, broadcaster, monkeypatch):
     expected = {}
+    grids = {frame_id: (1 + frame_id % 4, 1 + frame_id % 5) for frame_id in range(1, 41)}
     for frame_id in range(1, 41):
         ok, encoded = cv2.imencode('.jpg', np.full((64, 96, 3), frame_id * 5, dtype=np.uint8))
         assert ok
@@ -176,15 +200,16 @@ def test_http_metadata_and_jpeg_remain_paired_during_concurrent_updates(
     identifiers = iter(expected)
     monkeypatch.setattr(streamer.cv2, 'imencode',
                         lambda *args: (True, np.frombuffer(expected[next(identifiers)], dtype=np.uint8)))
-    publish(broadcaster)
+    publish(broadcaster, grid_shape=grids[1])
     _, first_headers, first_body = request(preview_server, '/preview-frame')
     assert first_body == expected[int(first_headers['X-Frame-Id'])]
+    assert_frame_headers(first_headers, broadcaster, 1, grids[1])
     errors = []
 
     def produce():
         try:
-            for _ in range(39):
-                publish(broadcaster)
+            for frame_id in range(2, 41):
+                publish(broadcaster, grid_shape=grids[frame_id])
                 time.sleep(.003)
         except BaseException as exc:
             errors.append(exc)
@@ -198,6 +223,7 @@ def test_http_metadata_and_jpeg_remain_paired_during_concurrent_updates(
             frame_id = int(headers['X-Frame-Id'])
             assert headers['X-Preview-Session'] == broadcaster.session_id
             assert body == expected[frame_id]
+            assert_frame_headers(headers, broadcaster, frame_id, grids[frame_id])
             assert cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR) is not None
     finally:
         producer.join(timeout=3)
