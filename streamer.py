@@ -152,71 +152,111 @@ class StreamingHandler(BaseHTTPRequestHandler):
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Camera Monitor Preview</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; overflow: hidden; }
         body {
-            background-color: #0f1117;
+            background: #000;
             color: #e6edf3;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            min-height: 100vh;
-            padding: 16px;
         }
-        header {
+        .monitor {
+            position: fixed;
+            inset: 0;
             width: 100%;
-            max-width: 1400px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 12px 20px;
-            background: #161b22;
-            border-radius: 8px;
-            margin-bottom: 16px;
-            border: 1px solid #30363d;
-        }
-        h1 { font-size: 1.25rem; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-        .live-dot { width: 10px; height: 10px; border-radius: 50%; background: #238636; box-shadow: 0 0 8px #238636; display: inline-block; }
-        .container {
-            width: 100%;
-            max-width: 1400px;
-            background: #000;
-            border-radius: 8px;
-            overflow: hidden;
-            border: 1px solid #30363d;
-            box-shadow: 0 8px 24px rgba(0,0,0,0.5);
-            display: flex;
-            justify-content: center;
-            align-items: center;
+            height: 100vh;
+            height: 100dvh;
         }
         img.stream {
             width: 100%;
-            height: auto;
-            max-height: 82vh;
+            height: 100%;
             object-fit: contain;
             display: block;
         }
-        footer {
-            margin-top: 12px;
-            font-size: 0.85rem;
-            color: #8b949e;
+        .monitor-menu {
+            position: fixed;
+            top: max(12px, env(safe-area-inset-top));
+            right: max(12px, env(safe-area-inset-right));
+            z-index: 1;
+        }
+        .monitor-menu summary, .menu-panel {
+            background: rgba(15, 17, 23, 0.5);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 8px;
+        }
+        .monitor-menu summary {
+            width: 44px;
+            height: 44px;
+            margin-left: auto;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            list-style: none;
+            cursor: pointer;
+            color: #fff;
+        }
+        .monitor-menu summary::-webkit-details-marker { display: none; }
+        .monitor-menu summary:focus-visible, .menu-panel a:focus-visible {
+            outline: 2px solid #79c0ff;
+            outline-offset: 3px;
+        }
+        .menu-panel {
+            position: absolute;
+            right: 0;
+            margin-top: 8px;
+            width: min(360px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+            max-height: calc(100dvh - 88px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+            overflow: auto;
+            padding: 16px;
+            line-height: 1.6;
+            font-size: 0.875rem;
+            overflow-wrap: anywhere;
+            text-shadow: 0 1px 3px #000;
+        }
+        .menu-panel h1 { font-size: 1rem; line-height: 1.4; margin-bottom: 12px; }
+        .menu-panel p + p { margin-top: 8px; }
+        .menu-panel a { color: #a5d6ff; text-underline-offset: 3px; }
+        .live-dot {
+            width: 8px;
+            height: 8px;
+            margin-right: 6px;
+            border-radius: 50%;
+            background: #3fb950;
+            display: inline-block;
         }
     </style>
 </head>
 <body>
-    <header>
-        <h1><span class="live-dot"></span> Camera Object Detection Monitor</h1>
-        <div>Source: <code>/dev/video0</code> &bull; Feed: <code>/stream</code></div>
-    </header>
-    <div class="container">
+    <main class="monitor" aria-label="Camera monitor">
         <img class="stream" src="/stream" alt="Live Camera Preview">
-    </div>
-    <footer>
-        Direct snapshot available at <a href="/preview.jpg" target="_blank" style="color: #58a6ff;">/preview.jpg</a> | Jetson Orin Nano
-    </footer>
+    </main>
+    <details class="monitor-menu">
+        <summary aria-label="Camera information" title="Camera information">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+        </summary>
+        <section class="menu-panel" aria-label="Camera information">
+            <h1><span class="live-dot" aria-hidden="true"></span>Camera Object Detection Monitor</h1>
+            <p>Source: <code>/dev/video0</code> &bull; Feed: <a href="/stream" target="_blank" rel="noopener">/stream</a></p>
+            <p>Direct snapshot available at <a href="/preview.jpg" target="_blank" rel="noopener">/preview.jpg</a></p>
+            <p>Jetson Orin Nano</p>
+        </section>
+    </details>
+    <script>
+        const menu = document.querySelector('.monitor-menu');
+        document.addEventListener('pointerdown', (event) => {
+            if (menu.open && !menu.contains(event.target)) menu.open = false;
+        });
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && menu.open) {
+                menu.open = false;
+                menu.querySelector('summary').focus();
+            }
+        });
+    </script>
 </body>
 </html>"""
             self.send_response(200)
