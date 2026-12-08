@@ -167,6 +167,13 @@ This temporary display hold adds no second JPEG encode. Partly usable frames
 still run inference and enter alert history as current images; old preview pixels
 are never substituted into inference or Telegram evidence.
 
+With `alert_media.debug_mode: true`, `[PREVIEW]` logs record canary hold starts,
+recoveries and timeouts. Numeric pane brightness summaries are logged when the
+dark-pane set changes and every 30 seconds, without saving images. Pane numbers
+are one-based; `sample_columns` names the sampled percentages at or below 3, 16
+and 32, the mean brightest channel, and the native percentage at or below 3
+(`-` means native verification was not needed).
+
 ### 3. Web Dashboard (Alternative)
 
 To run the legacy web dashboard with background segmentation:

@@ -343,6 +343,50 @@ def test_precomputed_raw_quality_is_reused_without_rescanning(broadcaster, monke
     assert metadata['frame_id'] == 1
 
 
+def test_debug_quality_logs_dark_transitions_and_periodic_summary_only(broadcaster, monkeypatch):
+    clock = {'now': 100.}
+    monkeypatch.setattr(streamer.time, 'monotonic', lambda: clock['now'])
+    logger = Mock()
+    broadcaster.debug_log = logger
+    good = camera_wall()
+    dim = good.copy()
+    dim[:48, :80] = 16
+    for raw in (good, good, dim, dim):
+        quality = analyze_black_panes(raw, 2, 2, diagnostics=True)
+        broadcaster.observe_quality(quality, raw.shape, (2, 2))
+    assert logger.call_count == 2
+    message = logger.call_args.args[0]
+    assert 'capture=3' in message and 'blank=[]' in message
+    assert '1:0.00/100.00/100.00/16.00/-' in message
+    clock['now'] = 130.
+    broadcaster.observe_quality(quality, dim.shape, (2, 2))
+    assert logger.call_count == 3
+    assert 'capture=5' in logger.call_args.args[0]
+    broadcaster.debug_log = None
+    broadcaster.observe_quality(None, None, None)  # No diagnostics work when disabled.
+    assert logger.call_count == 3
+
+
+def test_debug_guard_logs_recovery_and_timeout_without_repeated_hold_messages(broadcaster):
+    logger = Mock()
+    broadcaster.debug_log = logger
+    layout = (96, 160, 2, 2)
+    assert not broadcaster._hold_preview((3,), layout, 100.)
+    assert broadcaster._hold_preview((0, 3), layout, 101.)
+    assert broadcaster._hold_preview((0, 3), layout, 101.5)
+    assert broadcaster._hold_preview((0, 1, 3), layout, 102.)
+    assert not broadcaster._hold_preview((3,), layout, 102.1)
+    assert broadcaster._hold_preview((2, 3), layout, 103.)
+    assert not broadcaster._hold_preview((2, 3), layout, 105.)
+    assert not broadcaster._hold_preview((2, 3), layout, 106.)
+    messages = [call.args[0] for call in logger.call_args_list]
+    assert [message.split('decision=')[1].split()[0] for message in messages] == [
+        'baseline', 'hold_start', 'hold_changed', 'release_recovered',
+        'hold_start', 'release_timeout']
+    assert 'held=[1, 2]' in messages[3] and 'elapsed_ms=1100' in messages[3]
+    assert 'held=[3]' in messages[-1] and 'elapsed_ms=2000' in messages[-1]
+
+
 def test_main_skips_wholly_blank_capture_before_inference_but_processes_partial_wall(
         broadcaster, monkeypatch):
     import main as application

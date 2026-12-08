@@ -42,6 +42,7 @@ def main(frame_callback=None):
     # Start live preview HTTP server (port 8080)
     start_preview_server(host="0.0.0.0", port=8080)
     broadcaster = get_broadcaster()
+    broadcaster.debug_log = debug_print if DEBUG_MODE else None
 
     # Get singleton camera manager
     camera = get_camera_manager()
@@ -88,7 +89,11 @@ def main(frame_callback=None):
                 continue
 
             quality = analyze_black_panes(img, pipeline.tracking_config.rows,
-                                          pipeline.tracking_config.columns)
+                                          pipeline.tracking_config.columns,
+                                          diagnostics=DEBUG_MODE)
+            broadcaster.observe_quality(quality, img.shape,
+                                        (pipeline.tracking_config.rows,
+                                         pipeline.tracking_config.columns))
             if quality.all_blank:
                 skipped_blank_frames += 1
                 now = time.monotonic()

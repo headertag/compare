@@ -1,5 +1,6 @@
 """Synthetic capture-quality checks; no live camera images are used."""
 from dataclasses import FrozenInstanceError
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -123,6 +124,82 @@ def test_ordinary_frames_only_use_small_strided_views(monkeypatch):
     monkeypatch.setattr(frame_quality.cv2, 'inRange', unexpected_native_check)
     assert analyze_black_panes(frame, 4, 4).blank_panes == ()
     assert len(shapes) == 32
+
+
+def test_diagnostics_are_opt_in_without_extra_default_sample_statistics(monkeypatch):
+    frame = np.full((360, 640, 3), 16, np.uint8)
+    counts = Mock(wraps=np.count_nonzero)
+    monkeypatch.setattr(frame_quality.np, 'count_nonzero', counts)
+    monkeypatch.setattr(frame_quality.np, 'mean',
+                        Mock(side_effect=AssertionError('default analysis must not calculate diagnostic mean')))
+    result = analyze_black_panes(frame)
+    assert result.pane_stats == ()
+    assert result.blank_panes == ()
+    assert counts.call_count == 1  # Only the existing <=3 classification sample.
+
+
+def test_uniform_16_diagnostics_explain_intensity_cutoff_without_native_scan(monkeypatch):
+    frame = np.full((360, 640, 3), 16, np.uint8)
+    monkeypatch.setattr(frame_quality.cv2, 'inRange',
+                        Mock(side_effect=AssertionError('diagnostics must not add a native scan')))
+    ordinary = analyze_black_panes(frame)
+    result = analyze_black_panes(frame, diagnostics=True)
+    assert result.blank_panes == ordinary.blank_panes == ()
+    assert result.pane_count == ordinary.pane_count == 1
+    stats, = result.pane_stats
+    assert stats.pane == 0
+    assert stats.sample_black_percent == 0
+    assert stats.sample_le16_percent == stats.sample_le32_percent == 100
+    assert stats.sample_mean_peak == 16
+    assert stats.native_black_percent is None
+    with pytest.raises(FrozenInstanceError):
+        stats.pane = 1
+
+
+def test_sample_alias_diagnostics_explain_skipped_native_verification(monkeypatch):
+    frame = np.zeros((360, 640, 3), np.uint8)
+    frame[[0, 10], :] = 255
+    # Two thin rows are <1% of native pixels, but >5% of the strided sample.
+    assert float((frame.max(axis=2) <= 3).mean()) > .99
+    monkeypatch.setattr(frame_quality.cv2, 'inRange',
+                        Mock(side_effect=AssertionError('the unchanged sample gate must skip native verification')))
+    ordinary = analyze_black_panes(frame)
+    result = analyze_black_panes(frame, diagnostics=True)
+    assert result.blank_panes == ordinary.blank_panes == ()
+    stats, = result.pane_stats
+    assert stats.sample_black_percent == pytest.approx(100 * 34 / 36)
+    assert stats.sample_le16_percent == stats.sample_le32_percent == stats.sample_black_percent
+    assert stats.sample_mean_peak == pytest.approx(255 * 2 / 36)
+    assert stats.native_black_percent is None
+
+
+def test_diagnostics_reuse_native_verification_and_report_exact_fraction(monkeypatch):
+    frame = np.zeros((360, 640, 3), np.uint8)
+    frame[30:33, 10:60] = 220
+    masks = Mock(wraps=cv2.inRange)
+    counts = Mock(wraps=cv2.countNonZero)
+    monkeypatch.setattr(frame_quality.cv2, 'inRange', masks)
+    monkeypatch.setattr(frame_quality.cv2, 'countNonZero', counts)
+    result = analyze_black_panes(frame, diagnostics=True)
+    assert result.all_blank
+    assert masks.call_count == counts.call_count == 1
+    stats, = result.pane_stats
+    assert stats.native_black_percent == pytest.approx(100 * (360 * 640 - 150) / (360 * 640))
+
+
+def test_diagnostic_panes_are_row_major_and_native_fast_path_is_reused(monkeypatch):
+    frame = np.empty((120, 160, 3), np.uint8)
+    frame[:60, :80], frame[:60, 80:] = 0, 16
+    frame[60:, :80], frame[60:, 80:] = 32, 64
+    monkeypatch.setattr(frame_quality.cv2, 'inRange',
+                        Mock(side_effect=AssertionError('native maximum already proves the only blank pane')))
+    result = analyze_black_panes(frame, 2, 2, diagnostics=True)
+    assert result.blank_panes == (0,)
+    assert tuple(stats.pane for stats in result.pane_stats) == (0, 1, 2, 3)
+    assert tuple(stats.sample_mean_peak for stats in result.pane_stats) == (0, 16, 32, 64)
+    assert tuple(stats.sample_le16_percent for stats in result.pane_stats) == (100, 100, 0, 0)
+    assert tuple(stats.sample_le32_percent for stats in result.pane_stats) == (100, 100, 100, 0)
+    assert tuple(stats.native_black_percent for stats in result.pane_stats) == (100, None, None, None)
 
 
 @pytest.mark.parametrize('rows, columns', [(0, 1), (1, 0), (-1, 1), (1.5, 1), (True, 1), (4, 1), (1, 5)])

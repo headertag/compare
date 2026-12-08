@@ -34,8 +34,52 @@ class PreviewBroadcaster:
         self._hold_panes = frozenset()
         self._hold_started = None
         self.dropout_hold_seconds = 2.0
+        self.debug_log = None
+        self._quality_capture = 0
+        self._quality_signature = None
+        self._quality_log_at = None
         self.shm_path = "/dev/shm/preview.jpg"
         self.local_path = "preview.jpg"
+
+    def observe_quality(self, quality, shape, grid):
+        """Log numbers only, on dark-pane transitions or every 30 seconds.
+
+        This consumes the pre-inference sample statistics without reading or
+        saving pixels. With debug disabled it does no formatting or timing work.
+        """
+        if self.debug_log is None:
+            return
+        self._quality_capture += 1
+        dark = tuple(tuple(stat.pane for stat in quality.pane_stats
+                           if getattr(stat, field) >= 90)
+                     for field in ('sample_black_percent', 'sample_le16_percent',
+                                   'sample_le32_percent'))
+        signature = (shape[:2], grid, quality.blank_panes, dark)
+        now = time.monotonic()
+        if (signature == self._quality_signature and self._quality_log_at is not None
+                and now - self._quality_log_at < 30):
+            return
+        self._quality_signature = signature
+        self._quality_log_at = now
+        samples = ' '.join(
+            f'{stat.pane + 1}:{stat.sample_black_percent:.2f}/'
+            f'{stat.sample_le16_percent:.2f}/{stat.sample_le32_percent:.2f}/'
+            f'{stat.sample_mean_peak:.2f}/'
+            + ('-' if stat.native_black_percent is None else f'{stat.native_black_percent:.2f}')
+            for stat in quality.pane_stats)
+        self.debug_log(f'[PREVIEW] quality capture={self._quality_capture} '
+                       f'size={shape[1]}x{shape[0]} grid={grid[0]}x{grid[1]} '
+                       f'blank={[pane + 1 for pane in quality.blank_panes]} '
+                       f'sample_columns=le3_pct/le16_pct/le32_pct/mean_peak/native_le3_pct '
+                       f'samples={samples}')
+
+    def _log_hold(self, decision, black, held, elapsed=0):
+        if self.debug_log is not None:
+            self.debug_log(f'[PREVIEW] decision={decision} capture={self._quality_capture} '
+                           f'frame_id={self.frame_id} '
+                           f'black={[pane + 1 for pane in sorted(black)]} '
+                           f'held={[pane + 1 for pane in sorted(held)]} '
+                           f'elapsed_ms={elapsed * 1000:.0f}')
 
     def update_frame(self, frame, results=None, threshold=2.3, multi_box=None, status_text="Monitoring", target_width=1920, model_colors=None, confirmed_panes=(), grid_shape=(1, 1), source_frame=None, quality=None):
         """Encode this frame and hold the preview during brief black dropouts.
@@ -160,19 +204,27 @@ class PreviewBroadcaster:
             self._previous_black_panes = black
             self._hold_panes = frozenset()
             self._hold_started = None
+            self._log_hold('baseline', black, ())
             return False
+        previous_held = self._hold_panes
         newly_black = black - self._previous_black_panes
         self._previous_black_panes = black
         self._hold_panes = (self._hold_panes | newly_black) & black
         if not self._hold_panes:
+            if self._hold_started is not None:
+                self._log_hold('release_recovered', black, previous_held, now - self._hold_started)
             self._hold_started = None
             return False
         if self._hold_started is None:
             self._hold_started = now
+            self._log_hold('hold_start', black, self._hold_panes)
         if now - self._hold_started >= self.dropout_hold_seconds:
+            self._log_hold('release_timeout', black, self._hold_panes, now - self._hold_started)
             self._hold_started = None
             self._hold_panes = frozenset()
             return False
+        if previous_held and previous_held != self._hold_panes:
+            self._log_hold('hold_changed', black, self._hold_panes, now - self._hold_started)
         return True
 
     def get_jpeg(self):

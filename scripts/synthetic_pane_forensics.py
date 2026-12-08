@@ -196,7 +196,7 @@ def reproduce(case='wall_then_person', seed=SEED, output=None, drain_pending=Fal
 
     overrides = dict(get_camera_manager=lambda:Camera(), get_model_pipeline=lambda:pipeline,
                      RuntimeHealth=Health, start_preview_server=lambda **kw:None,
-                     get_broadcaster=lambda:SimpleNamespace(update_frame=encode),
+                     get_broadcaster=lambda:SimpleNamespace(update_frame=encode, observe_quality=lambda *args: None),
                      initialize_bot=lambda:None, AlertMediaSender=Sender, LightingService=Lighting,
                      AlertHistory=history_factory, AlertDispatcher=dispatcher_factory, datetime=Clock, DEBUG_MODE=False,
                      EXECUTION_MODE='sequential', INTER_FRAME_DELAY=0,

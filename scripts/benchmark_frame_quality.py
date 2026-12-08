@@ -14,6 +14,7 @@ from frame_quality import analyze_black_panes
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--iterations', type=int, default=200)
+    parser.add_argument('--diagnostics', action='store_true', help='Include debug sample statistics')
     args = parser.parse_args()
     if args.iterations < 1:
         parser.error('--iterations must be positive')
@@ -40,11 +41,11 @@ def main():
                             ('four blank', four_blank), ('four + labels', four_labels),
                             ('all blank', all_blank), ('all + labels', all_labels)]:
             for _ in range(10):
-                analyze_black_panes(frame, 4, 4)
+                analyze_black_panes(frame, 4, 4, diagnostics=args.diagnostics)
             samples = []
             for _ in range(args.iterations):
                 began = time.perf_counter_ns()
-                analyze_black_panes(frame, 4, 4)
+                analyze_black_panes(frame, 4, 4, diagnostics=args.diagnostics)
                 samples.append((time.perf_counter_ns() - began) / 1_000_000)
             print(f'{width}x{height:<4}  {name:<16}  {statistics.median(samples):7.3f}  {np.percentile(samples, 95):7.3f}')
 
