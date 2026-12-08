@@ -24,6 +24,7 @@ class BlackPaneAnalysis:
     blank_panes: tuple[int, ...]
     pane_count: int
     pane_stats: tuple[BlackPaneStats, ...] = ()
+    preview_blank_panes: tuple[int, ...] = ()
 
     @property
     def all_blank(self) -> bool:
@@ -32,13 +33,14 @@ class BlackPaneAnalysis:
 
 def analyze_black_panes(frame: np.ndarray, rows: int = 1, columns: int = 1, *,
                         diagnostics: bool = False) -> BlackPaneAnalysis:
-    """Find panes with >=99% of native pixels at or below 3 in every channel.
+    """Find strictly blank captures and label-tolerant preview dropout panes.
 
     Ordinary panes only require a strided view of at most 64 x 36 pixels.
-    A deliberately looser 95% sample prefilter tolerates sampling variation
-    around small NVR labels; candidates must still pass the exact native-pixel
-    99% check. Sampling can miss a blank pane, but cannot cause a pane containing
-    more than 1% nonblack pixels to be classified as blank.
+    A 90% sample prefilter tolerates sampling variation around NVR borders and
+    labels. Candidates receive one exact native-pixel check: >=99% near-black
+    remains the strict inference-skip criterion, while >=97% marks a preview
+    dropout candidate. Near-black always means <=3 in every channel. Sampling
+    can miss candidates, but cannot bypass either native-percentage threshold.
 
     Optional numeric diagnostics reuse these samples and any native verification
     already required for classification. They never add a native-pixel scan.
@@ -51,6 +53,7 @@ def analyze_black_panes(frame: np.ndarray, rows: int = 1, columns: int = 1, *,
             raise ValueError(f'Frame quality {name} must be a positive integer no larger than the image dimension')
     rows, columns = int(rows), int(columns)
     blank = []
+    preview_blank = []
     stats = [] if diagnostics else None
     for row in range(rows):
         top, bottom = row * height // rows, (row + 1) * height // rows
@@ -67,21 +70,23 @@ def analyze_black_panes(frame: np.ndarray, rows: int = 1, columns: int = 1, *,
             sampled_black = np.count_nonzero(sample_mask)
             native_black = None
             pane_id = row * columns + column
-            if sampled_black * 100 >= sample_mask.size * 95:
+            if sampled_black * 100 >= sample_mask.size * 90:
                 # A native maximum proves every pixel is near-black without
                 # allocating a pane-sized mask. If the sample already shows any
                 # nonblack pixel, this fast path cannot succeed: go straight to
                 # the ratio check for sparse labels instead.
                 if sampled_black == sample_mask.size and pane.max() <= 3:
                     native_black = pane.shape[0] * pane.shape[1]
-                    blank.append(pane_id)
                 else:
                     # This native-resolution verification prevents strided
                     # sampling from hiding narrow detail between sample positions.
                     mask = cv2.inRange(pane, (0, 0, 0), (3, 3, 3))
                     native_black = cv2.countNonZero(mask)
-                    if native_black * 100 >= mask.size * 99:
-                        blank.append(pane_id)
+                native_pixels = pane.shape[0] * pane.shape[1]
+                if native_black * 100 >= native_pixels * 99:
+                    blank.append(pane_id)
+                if native_black * 100 >= native_pixels * 97:
+                    preview_blank.append(pane_id)
             if diagnostics:
                 stats.append(BlackPaneStats(
                     pane=pane_id,
@@ -91,4 +96,5 @@ def analyze_black_panes(frame: np.ndarray, rows: int = 1, columns: int = 1, *,
                     sample_mean_peak=float(np.mean(sample_peak)),
                     native_black_percent=(None if native_black is None else
                                           100.0 * native_black / (pane.shape[0] * pane.shape[1]))))
-    return BlackPaneAnalysis(tuple(blank), int(rows * columns), tuple(stats) if diagnostics else ())
+    return BlackPaneAnalysis(tuple(blank), int(rows * columns), tuple(stats) if diagnostics else (),
+                             preview_blank_panes=tuple(preview_blank))

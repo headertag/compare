@@ -150,11 +150,13 @@ newly processed frames, so the existing camera-health checks remain relevant.
 Direct MJPEG clients can continue to use `/stream` or `/video_feed`; snapshot links
 remain available separately.
 
-Black camera dropouts are checked on raw pixels before inference: a pane is
-considered blank when at least 99% of its pixels have every color channel at most
-3 out of 255, allowing small camera labels to remain. A small sample identifies
-candidates, which are then verified at full resolution. When every pane is blank,
-the capture is skipped without running the models or refreshing preview age.
+Black camera dropouts are checked on raw pixels before inference. A small sample
+identifies candidates, which are then verified at full resolution. For the preview,
+a pane is considered blank when at least 97% of its pixels have every color channel
+at most 3 out of 255, allowing camera labels and borders to remain. Skipping
+inference requires a stricter 99% black in every pane, so the display safeguard
+does not discard captures containing more visible detail. Such wholly blank
+captures are skipped without running the models or refreshing preview age.
 
 The first previously working pane that goes black acts as a canary for a brief,
 staggered camera-wall dropout. The preview holds its last good image until the

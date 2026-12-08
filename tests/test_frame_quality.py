@@ -18,6 +18,7 @@ def test_all_black_and_sparse_nvr_labels_are_blank():
             frame[row * 180 + 4:row * 180 + 7, column * 320 + 10:column * 320 + 60] = 220
     result = analyze_black_panes(frame, 4, 4)
     assert result.blank_panes == tuple(range(16))
+    assert result.preview_blank_panes == result.blank_panes
     assert result.all_blank
     assert result.pane_count == 16
     with pytest.raises(FrozenInstanceError):
@@ -69,10 +70,38 @@ def test_dark_textured_night_and_a_single_nonblack_color_channel_are_retained():
     assert not analyze_black_panes(blue_only).all_blank
 
 
-def test_more_than_one_percent_visible_detail_is_retained():
+def test_more_than_one_percent_detail_is_not_skipped_before_inference():
     frame = np.zeros((360, 640, 3), np.uint8)
     frame[100:105, :] = 12  # 1.39% visible detail, still otherwise black.
-    assert not analyze_black_panes(frame).all_blank
+    result = analyze_black_panes(frame)
+    assert not result.all_blank
+    assert result.preview_blank_panes == (0,)
+
+
+@pytest.mark.parametrize('visible_pixels,strict,preview', [
+    (100, True, True), (101, False, True), (200, False, True),
+    (283, False, True), (300, False, True), (301, False, False),
+])
+def test_preview_label_tolerance_keeps_strict_inference_boundary(visible_pixels, strict, preview):
+    frame = np.zeros((100, 100, 3), np.uint8)
+    frame.reshape(-1, 3)[:visible_pixels] = 220
+    result = analyze_black_panes(frame, diagnostics=True)
+    assert result.all_blank is strict
+    assert result.blank_panes == ((0,) if strict else ())
+    assert result.preview_blank_panes == ((0,) if preview else ())
+    assert result.pane_stats[0].native_black_percent == pytest.approx(100 - visible_pixels / 100)
+
+
+def test_preview_threshold_applies_to_each_pane_without_making_whole_capture_skippable():
+    frame = np.zeros((200, 200, 3), np.uint8)
+    # Native black percentages are100,98,97,96 in row-major order.
+    frame[:2, 100:] = 220
+    frame[100:103, :100] = 220
+    frame[100:104, 100:] = 220
+    result = analyze_black_panes(frame, 2, 2)
+    assert result.blank_panes == (0,)
+    assert result.preview_blank_panes == (0, 1, 2)
+    assert not result.all_blank
 
 
 def test_exact_native_99_percent_boundary():
@@ -101,7 +130,9 @@ def test_native_verification_rejects_detail_between_every_sample(monkeypatch):
         return native_in_range(pane, lower, upper)
 
     monkeypatch.setattr(frame_quality.cv2, 'inRange', verify)
-    assert not analyze_black_panes(frame).all_blank
+    result = analyze_black_panes(frame)
+    assert not result.all_blank
+    assert result.preview_blank_panes == ()
     assert calls == [(360, 640, 3)]
 
 
@@ -145,6 +176,7 @@ def test_uniform_16_diagnostics_explain_intensity_cutoff_without_native_scan(mon
     ordinary = analyze_black_panes(frame)
     result = analyze_black_panes(frame, diagnostics=True)
     assert result.blank_panes == ordinary.blank_panes == ()
+    assert result.preview_blank_panes == ordinary.preview_blank_panes == ()
     assert result.pane_count == ordinary.pane_count == 1
     stats, = result.pane_stats
     assert stats.pane == 0
@@ -156,21 +188,37 @@ def test_uniform_16_diagnostics_explain_intensity_cutoff_without_native_scan(mon
         stats.pane = 1
 
 
-def test_sample_alias_diagnostics_explain_skipped_native_verification(monkeypatch):
+def test_border_alias_now_reaches_native_check_without_extra_diagnostic_scans(monkeypatch):
     frame = np.zeros((360, 640, 3), np.uint8)
     frame[[0, 10], :] = 255
     # Two thin rows are <1% of native pixels, but >5% of the strided sample.
     assert float((frame.max(axis=2) <= 3).mean()) > .99
-    monkeypatch.setattr(frame_quality.cv2, 'inRange',
-                        Mock(side_effect=AssertionError('the unchanged sample gate must skip native verification')))
+    masks = Mock(wraps=cv2.inRange)
+    counts = Mock(wraps=cv2.countNonZero)
+    monkeypatch.setattr(frame_quality.cv2, 'inRange', masks)
+    monkeypatch.setattr(frame_quality.cv2, 'countNonZero', counts)
     ordinary = analyze_black_panes(frame)
     result = analyze_black_panes(frame, diagnostics=True)
-    assert result.blank_panes == ordinary.blank_panes == ()
+    assert result.blank_panes == ordinary.blank_panes == (0,)
+    assert result.preview_blank_panes == ordinary.preview_blank_panes == (0,)
+    assert result.all_blank
+    assert masks.call_count == counts.call_count == 2  # Once per analysis, for both thresholds.
     stats, = result.pane_stats
     assert stats.sample_black_percent == pytest.approx(100 * 34 / 36)
     assert stats.sample_le16_percent == stats.sample_le32_percent == stats.sample_black_percent
     assert stats.sample_mean_peak == pytest.approx(255 * 2 / 36)
-    assert stats.native_black_percent is None
+    assert stats.native_black_percent == pytest.approx(100 * 358 / 360)
+
+
+def test_sample_prefilter_still_skips_native_work_below_90_percent(monkeypatch):
+    frame = np.zeros((360, 640, 3), np.uint8)
+    frame[[0, 10, 20, 30], :] = 255
+    monkeypatch.setattr(frame_quality.cv2, 'inRange',
+                        Mock(side_effect=AssertionError('sample gate should avoid this native scan')))
+    result = analyze_black_panes(frame, diagnostics=True)
+    assert result.blank_panes == result.preview_blank_panes == ()
+    assert result.pane_stats[0].sample_black_percent == pytest.approx(100 * 32 / 36)
+    assert result.pane_stats[0].native_black_percent is None
 
 
 def test_diagnostics_reuse_native_verification_and_report_exact_fraction(monkeypatch):

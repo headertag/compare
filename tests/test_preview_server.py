@@ -246,6 +246,22 @@ def test_canary_holds_whole_http_preview_until_recovery(
     assert_frame_headers(headers, broadcaster, 2, (2, 2))
 
 
+def test_camera_labels_covering_two_percent_trigger_preview_hold_only(broadcaster):
+    previous = publish(broadcaster, 70, grid_shape=(2, 2))
+    raw = camera_wall(value=90)
+    raw[:48, :80] = 0
+    raw[0, :80] = 255  # 2.08% remains visible: fails the strict inference skip.
+    quality = analyze_black_panes(raw, 2, 2)
+    assert quality.blank_panes == ()
+    assert quality.preview_blank_panes == (0,)
+    current = broadcaster.update_frame(raw, grid_shape=(2, 2), quality=quality)
+    assert current != previous  # Current capture is still available for alert history.
+    assert broadcaster.get_jpeg() == previous
+    assert broadcaster.frame_id == 1
+    recovered = publish(broadcaster, 110, grid_shape=(2, 2))
+    assert broadcaster.get_jpeg() == recovered and broadcaster.frame_id == 2
+
+
 def test_staggered_dropout_holds_until_every_newly_bad_pane_recovers(broadcaster, monkeypatch):
     clock = {'now': 100.}
     monkeypatch.setattr(streamer.time, 'monotonic', lambda: clock['now'])

@@ -54,7 +54,7 @@ class PreviewBroadcaster:
                            if getattr(stat, field) >= 90)
                      for field in ('sample_black_percent', 'sample_le16_percent',
                                    'sample_le32_percent'))
-        signature = (shape[:2], grid, quality.blank_panes, dark)
+        signature = (shape[:2], grid, quality.blank_panes, quality.preview_blank_panes, dark)
         now = time.monotonic()
         if (signature == self._quality_signature and self._quality_log_at is not None
                 and now - self._quality_log_at < 30):
@@ -70,6 +70,7 @@ class PreviewBroadcaster:
         self.debug_log(f'[PREVIEW] quality capture={self._quality_capture} '
                        f'size={shape[1]}x{shape[0]} grid={grid[0]}x{grid[1]} '
                        f'blank={[pane + 1 for pane in quality.blank_panes]} '
+                       f'preview_blank={[pane + 1 for pane in quality.preview_blank_panes]} '
                        f'sample_columns=le3_pct/le16_pct/le32_pct/mean_peak/native_le3_pct '
                        f'samples={samples}')
 
@@ -171,7 +172,7 @@ class PreviewBroadcaster:
                 return jpeg_bytes
             with self.condition:
                 now = time.monotonic()
-                if self._hold_preview(quality.blank_panes, (orig_h, orig_w, rows, columns), now):
+                if self._hold_preview(quality.preview_blank_panes, (orig_h, orig_w, rows, columns), now):
                     return jpeg_bytes
                 self.latest_jpeg = jpeg_bytes
                 self.latest_frame = preview_img
