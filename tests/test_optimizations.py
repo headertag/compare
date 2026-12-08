@@ -35,7 +35,7 @@ def test_broadcaster_event_driven_notification():
     from streamer import PreviewBroadcaster
     broadcaster = PreviewBroadcaster()
     
-    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame = np.full((720, 1280, 3), 40, dtype=np.uint8)
     initial_id = broadcaster.frame_id
     
     broadcaster.update_frame(frame, status_text="Test Event")

@@ -5,6 +5,7 @@ import uuid
 import cv2
 from pathlib import Path
 from alert_media import draw_confirmed_panes
+from frame_quality import analyze_black_panes
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlsplit
@@ -28,16 +29,30 @@ class PreviewBroadcaster:
         self.frame_id = 0
         self.session_id = uuid.uuid4().hex
         self.grid_shape = (1, 1)
+        self._preview_layout = None
+        self._previous_black_panes = frozenset()
+        self._hold_panes = frozenset()
+        self._hold_started = None
+        self.dropout_hold_seconds = 2.0
         self.shm_path = "/dev/shm/preview.jpg"
         self.local_path = "preview.jpg"
 
-    def update_frame(self, frame, results=None, threshold=2.3, multi_box=None, status_text="Monitoring", target_width=1920, model_colors=None, confirmed_panes=(), grid_shape=(1, 1)):
-        """Update current frame, draw candidate bounding boxes, and encode lightweight preview JPEG."""
+    def update_frame(self, frame, results=None, threshold=2.3, multi_box=None, status_text="Monitoring", target_width=1920, model_colors=None, confirmed_panes=(), grid_shape=(1, 1), source_frame=None, quality=None):
+        """Encode this frame and hold the preview during brief black dropouts.
+
+        The return value always belongs to this frame, so alert history keeps its
+        existing aging/evidence semantics even when the preview holds its last
+        good image. Pass unannotated pixels when ``frame`` already has overlays.
+        """
         rows, columns = grid_shape
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 1
                for value in (rows, columns)):
             raise ValueError('Preview grid rows and columns must be positive integers')
         orig_h, orig_w = frame.shape[:2]
+        source = frame if source_frame is None else source_frame
+        # Main already checked raw pixels before inference. Standalone preview
+        # callers still get the same check, before overlays add visible pixels.
+        quality = quality if quality is not None else analyze_black_panes(source, rows, columns)
 
         # Decouple preview resolution from 2K inference resolution for fast, low-latency streaming
         if orig_w > target_width:
@@ -106,11 +121,18 @@ class PreviewBroadcaster:
         ret, jpeg = cv2.imencode('.jpg', preview_img, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         if ret:
             jpeg_bytes = jpeg.tobytes()
+            if quality.all_blank:
+                # Do not advance identity/freshness or replace snapshots: the
+                # browser holds its good image, and prolonged loss still goes stale.
+                return jpeg_bytes
             with self.condition:
+                now = time.monotonic()
+                if self._hold_preview(quality.blank_panes, (orig_h, orig_w, rows, columns), now):
+                    return jpeg_bytes
                 self.latest_jpeg = jpeg_bytes
                 self.latest_frame = preview_img
                 self.last_update_time = time.time()
-                self.last_update_monotonic = time.monotonic()
+                self.last_update_monotonic = now
                 self.grid_shape = (rows, columns)
                 self.frame_id += 1
                 self.condition.notify_all()
@@ -125,6 +147,33 @@ class PreviewBroadcaster:
                 pass
             return jpeg_bytes
         return None
+
+    def _hold_preview(self, black_panes, layout, now):
+        """Hold a brief staggered dropout, without hiding a failed pane forever.
+
+        Called under the publication lock. Already-black/unused panes are not
+        a canary; only a previously visible pane becoming black starts a hold.
+        """
+        black = frozenset(black_panes)
+        if layout != self._preview_layout:
+            self._preview_layout = layout
+            self._previous_black_panes = black
+            self._hold_panes = frozenset()
+            self._hold_started = None
+            return False
+        newly_black = black - self._previous_black_panes
+        self._previous_black_panes = black
+        self._hold_panes = (self._hold_panes | newly_black) & black
+        if not self._hold_panes:
+            self._hold_started = None
+            return False
+        if self._hold_started is None:
+            self._hold_started = now
+        if now - self._hold_started >= self.dropout_hold_seconds:
+            self._hold_started = None
+            self._hold_panes = frozenset()
+            return False
+        return True
 
     def get_jpeg(self):
         with self.lock:

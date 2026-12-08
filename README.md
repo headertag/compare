@@ -150,6 +150,23 @@ newly processed frames, so the existing camera-health checks remain relevant.
 Direct MJPEG clients can continue to use `/stream` or `/video_feed`; snapshot links
 remain available separately.
 
+Black camera dropouts are checked on raw pixels before inference: a pane is
+considered blank when at least 99% of its pixels have every color channel at most
+3 out of 255, allowing small camera labels to remain. A small sample identifies
+candidates, which are then verified at full resolution. When every pane is blank,
+the capture is skipped without running the models or refreshing preview age.
+
+The first previously working pane that goes black acts as a canary for a brief,
+staggered camera-wall dropout. The preview holds its last good image until the
+affected panes recover, for at most two seconds. Permanently unused black panes
+do not start a hold; a failed individual camera cannot freeze the other panes
+indefinitely. Holds do not refresh preview age, so an entirely blank source still
+produces the normal stale warning after ten seconds.
+
+This temporary display hold adds no second JPEG encode. Partly usable frames
+still run inference and enter alert history as current images; old preview pixels
+are never substituted into inference or Telegram evidence.
+
 ### 3. Web Dashboard (Alternative)
 
 To run the legacy web dashboard with background segmentation:

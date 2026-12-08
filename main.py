@@ -23,6 +23,7 @@ from config import (
     MODELS_CONFIG,
 )
 from health import RuntimeHealth
+from frame_quality import analyze_black_panes
 from alert_dispatch import AlertDispatcher
 from trajectory import pane_bounds
 from camera import get_camera_manager
@@ -74,6 +75,8 @@ def main(frame_callback=None):
         def terminate(signum, frame):
             raise KeyboardInterrupt
         signal.signal(signal.SIGTERM, terminate)
+    skipped_blank_frames = 0
+    last_blank_report = 0.0
     try:
         while True:
             # Get latest frame from camera manager
@@ -82,6 +85,20 @@ def main(frame_callback=None):
             if img is None:
                 # No new frame available, wait briefly
                 time.sleep(0.01)
+                continue
+
+            quality = analyze_black_panes(img, pipeline.tracking_config.rows,
+                                          pipeline.tracking_config.columns)
+            if quality.all_blank:
+                skipped_blank_frames += 1
+                now = time.monotonic()
+                if now - last_blank_report >= 30:
+                    # Keep the process heartbeat alive, but do not pretend an
+                    # unusable capture completed inference or refresh frame age.
+                    health.update(blank_frames_skipped=skipped_blank_frames,
+                                  last_blank_capture_at=time.time())
+                    debug_print(f'[PREVIEW] Blank captures skipped before inference: {skipped_blank_frames}')
+                    last_blank_report = now
                 continue
 
             # Run inference dynamically across all enabled models in pipeline
@@ -109,7 +126,8 @@ def main(frame_callback=None):
                 display, results=results, threshold=ALERT_SENSITIVITY_THRESHOLD,
                 multi_box=multi_box, model_colors=pipeline.get_model_colors(),
                 confirmed_panes=pipeline.get_confirmed_panes(),
-                grid_shape=(pipeline.tracking_config.rows, pipeline.tracking_config.columns))
+                grid_shape=(pipeline.tracking_config.rows, pipeline.tracking_config.columns),
+                source_frame=img, quality=quality)
             source = (pipeline.stream_generation, img.shape[:2])
             dispatcher.set_source(source)
             # Retain prequalification observations; selection below restricts the

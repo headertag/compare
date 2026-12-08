@@ -2,13 +2,18 @@
 import http.client
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlencode
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
 import pytest
 
 import streamer
+from alert_media import AlertHistory, MediaConfig
+from frame_quality import analyze_black_panes
 
 
 @pytest.fixture
@@ -21,6 +26,20 @@ def broadcaster(tmp_path):
 def publish(broadcaster, value=40, *, grid_shape=(1, 1)):
     return broadcaster.update_frame(np.full((96, 160, 3), value, dtype=np.uint8),
                                     grid_shape=grid_shape)
+
+
+def camera_wall(black_panes=(), *, grid_shape=(2, 2), shape=(96, 160), value=60):
+    """A synthetic wall whose unavailable panes retain a tiny camera label."""
+    height, width = shape
+    rows, columns = grid_shape
+    raw = np.full((height, width, 3), value, dtype=np.uint8)
+    for pane in black_panes:
+        row, column = divmod(pane, columns)
+        left, right = column * width // columns, (column + 1) * width // columns
+        top, bottom = row * height // rows, (row + 1) * height // rows
+        raw[top:bottom, left:right] = 0
+        raw[top + 2, left + 2:left + 7] = 255
+    return raw
 
 
 @pytest.fixture
@@ -54,6 +73,7 @@ def assert_frame_headers(headers, broadcaster, frame_id, grid_shape=(1, 1)):
     assert headers['X-Frame-Id'] == str(frame_id)
     assert headers['X-Grid-Rows'] == str(grid_shape[0])
     assert headers['X-Grid-Columns'] == str(grid_shape[1])
+    assert 'X-Black-Panes' not in headers
     assert headers['Cache-Control'] == 'no-store'
 
 
@@ -83,6 +103,292 @@ def test_failed_encoding_keeps_the_previous_jpeg_grid_and_identity(broadcaster, 
     assert received == jpeg
     assert metadata['frame_id'] == before['frame_id']
     assert (metadata['rows'], metadata['columns']) == (4, 4)
+
+
+def test_black_raw_frame_holds_preview_despite_bright_annotations_then_recovers(broadcaster):
+    good = publish(broadcaster, 60, grid_shape=(2, 3))
+    _, before = broadcaster.get_preview_frame(timeout=0)
+    saved_frame = broadcaster.latest_frame.copy()
+    saved_wall = broadcaster.last_update_time
+    saved_monotonic = broadcaster.last_update_monotonic
+    path = Path(broadcaster.shm_path)
+    saved_mtime = path.stat().st_mtime_ns
+    raw = np.zeros((96, 160, 3), dtype=np.uint8)
+    annotated = raw.copy()
+    cv2.rectangle(annotated, (80, 60), (140, 85), (255, 255, 255), -1)
+
+    current = broadcaster.update_frame(annotated, source_frame=raw, grid_shape=(4, 4))
+
+    # Current bytes still belong to this frame for alert history; only preview
+    # publication is withheld. Returning the retained JPEG would invent evidence.
+    assert current and current != good
+    decoded = cv2.imdecode(np.frombuffer(current, np.uint8), cv2.IMREAD_COLOR)
+    assert decoded[75, 100].min() > 240
+    assert decoded[75, 20].max() < 5
+    assert not raw.any()
+    assert broadcaster.get_jpeg() == good
+    assert np.array_equal(broadcaster.latest_frame, saved_frame)
+    assert broadcaster.last_update_time == saved_wall
+    assert broadcaster.last_update_monotonic == saved_monotonic
+    unchanged, metadata = broadcaster.get_preview_frame(before['session_id'], before['frame_id'], timeout=0)
+    assert unchanged is None
+    assert metadata['frame_id'] == before['frame_id']
+    assert (metadata['rows'], metadata['columns']) == (2, 3)
+    assert metadata['age_ms'] >= before['age_ms']
+    assert path.read_bytes() == good
+    assert path.stat().st_mtime_ns == saved_mtime
+
+    recovered = publish(broadcaster, 140, grid_shape=(4, 4))
+    received, metadata = broadcaster.get_preview_frame(before['session_id'], before['frame_id'], timeout=0)
+    assert received == recovered and received != good
+    assert metadata['frame_id'] == before['frame_id'] + 1
+    assert (metadata['rows'], metadata['columns']) == (4, 4)
+    assert path.read_bytes() == recovered
+
+
+@pytest.mark.parametrize('value', [0, 3])
+def test_initial_black_frame_encodes_for_history_without_publishing_a_preview(broadcaster, value):
+    current = broadcaster.update_frame(np.full((96, 160, 3), value, dtype=np.uint8),
+                                       grid_shape=(4, 4))
+    assert current
+    assert cv2.imdecode(np.frombuffer(current, np.uint8), cv2.IMREAD_COLOR) is not None
+    assert broadcaster.get_jpeg() is None
+    assert broadcaster.latest_frame is None
+    assert broadcaster.last_update_time == 0
+    assert broadcaster.last_update_monotonic is None
+    assert not Path(broadcaster.shm_path).exists()
+    received, metadata = broadcaster.get_preview_frame(timeout=0)
+    assert received is None
+    assert metadata == {'session_id': broadcaster.session_id, 'frame_id': 0,
+                        'age_ms': None, 'rows': 1, 'columns': 1}
+
+
+def test_faint_single_channel_detail_covering_over_one_percent_keeps_a_dark_frame(broadcaster):
+    raw = np.zeros((96, 160, 3), dtype=np.uint8)
+    # Preserve real dark detail even though its blue-only luminance is very low.
+    raw[40:60, 80:100, 0] = 4
+    jpeg = broadcaster.update_frame(raw)
+    received, metadata = broadcaster.get_preview_frame(timeout=0)
+    assert received == jpeg and received
+    assert metadata['frame_id'] == 1
+
+
+def test_dark_textured_night_frame_is_published(broadcaster):
+    texture = (np.indices((96, 160)).sum(axis=0) % 24).astype(np.uint8)
+    raw = np.repeat(texture[:, :, None], 3, axis=2)
+    jpeg = broadcaster.update_frame(raw)
+    assert broadcaster.get_jpeg() == jpeg and jpeg
+    assert broadcaster.frame_id == 1
+
+
+def test_initial_unused_black_pane_does_not_freeze_the_camera_wall(broadcaster):
+    raw = np.full((96, 160, 3), 40, dtype=np.uint8)
+    raw[:24, :40] = 0
+    jpeg = broadcaster.update_frame(raw, grid_shape=(4, 4))
+    received, metadata = broadcaster.get_preview_frame(timeout=0)
+    assert received == jpeg and received
+    assert (metadata['rows'], metadata['columns']) == (4, 4)
+    assert metadata['frame_id'] == 1
+    assert 'black_panes' not in metadata
+    for value in (50, 60):
+        raw[:] = value
+        raw[:24, :40] = 0
+        current = broadcaster.update_frame(raw, grid_shape=(4, 4))
+        assert broadcaster.get_jpeg() == current
+    assert broadcaster.frame_id == 3
+
+
+def test_current_return_bytes_still_age_history_for_direct_broadcaster_consumers(broadcaster):
+    history = AlertHistory(MediaConfig(history_frames=2))
+    good = publish(broadcaster)
+    history.append(good, 0, 'synthetic', has_person=True)
+    for timestamp in (1, 2):
+        current = broadcaster.update_frame(np.zeros((96, 160, 3), dtype=np.uint8))
+        assert current and current != good
+        history.append(current, timestamp, 'synthetic', has_person=False)
+    assert history.snapshot() == ()
+    assert [frame.timestamp for frame in history.frames] == [1, 2]
+    assert broadcaster.get_jpeg() == good
+    assert broadcaster.frame_id == 1
+
+
+def test_sparse_camera_labels_do_not_publish_a_nearly_black_capture(broadcaster):
+    previous = publish(broadcaster, grid_shape=(4, 4))
+    source = np.zeros((96, 160, 3), dtype=np.uint8)
+    # Tiny capture labels remain visible even when all sixteen feeds go black.
+    for row in range(4):
+        for column in range(4):
+            source[row * 24 + 2, column * 40 + 2:column * 40 + 7] = 255
+    current = broadcaster.update_frame(source, grid_shape=(4, 4))
+    assert current and current != previous
+    assert broadcaster.get_jpeg() == previous
+    assert broadcaster.frame_id == 1
+
+
+def test_canary_holds_whole_http_preview_until_recovery(
+        preview_server, broadcaster):
+    previous = publish(broadcaster, 70, grid_shape=(2, 2))
+    source = np.full((96, 160, 3), 90, dtype=np.uint8)
+    source[:48, 80:] = 0  # Pane2 is unavailable; the other panes keep advancing.
+    source[2, 82:87] = 255
+    current = broadcaster.update_frame(source, grid_shape=(2, 2))
+    status, headers, body = request(preview_server, '/preview-frame')
+    assert current != previous
+    assert status == 200 and body == previous
+    assert_frame_headers(headers, broadcaster, 1, (2, 2))
+    query = urlencode({'session': broadcaster.session_id, 'after': 1})
+    status, headers, body = request(preview_server, '/preview-frame?' + query)
+    assert status == 204 and body == b''
+    assert_frame_headers(headers, broadcaster, 1, (2, 2))
+    recovered = publish(broadcaster, 140, grid_shape=(2, 2))
+    status, headers, body = request(preview_server, '/preview-frame?' + query)
+    assert status == 200 and body == recovered
+    assert_frame_headers(headers, broadcaster, 2, (2, 2))
+
+
+def test_staggered_dropout_holds_until_every_newly_bad_pane_recovers(broadcaster, monkeypatch):
+    clock = {'now': 100.}
+    monkeypatch.setattr(streamer.time, 'monotonic', lambda: clock['now'])
+    encoder = Mock(wraps=streamer.cv2.imencode)
+    monkeypatch.setattr(streamer.cv2, 'imencode', encoder)
+    good = broadcaster.update_frame(camera_wall(), grid_shape=(2, 2))
+    saved_frame = broadcaster.latest_frame.copy()
+    saved_wall = broadcaster.last_update_time
+    path = Path(broadcaster.shm_path)
+    saved_mtime = path.stat().st_mtime_ns
+    for stamp, missing in [(100.1, (0,)), (100.6, (0, 1)), (100.9, (1,))]:
+        clock['now'] = stamp
+        current = broadcaster.update_frame(camera_wall(missing, value=80), grid_shape=(2, 2))
+        assert current and current != good
+        assert broadcaster.get_jpeg() == good
+        assert broadcaster.frame_id == 1
+        assert np.array_equal(broadcaster.latest_frame, saved_frame)
+        assert broadcaster.last_update_time == saved_wall
+        assert broadcaster.last_update_monotonic == 100.
+        assert path.read_bytes() == good and path.stat().st_mtime_ns == saved_mtime
+    unchanged, metadata = broadcaster.get_preview_frame(broadcaster.session_id, 1, timeout=0)
+    assert unchanged is None and metadata['age_ms'] == 900
+    clock['now'] = 101.1
+    recovered = broadcaster.update_frame(camera_wall(value=100), grid_shape=(2, 2))
+    assert broadcaster.get_jpeg() == recovered and recovered != good
+    assert broadcaster.frame_id == 2
+    # Current alert-history bytes still receive one encode per processed frame;
+    # holding the preview never adds a second encode or a compositing pass.
+    assert encoder.call_count == 5
+
+
+def test_staggered_panes_cannot_extend_hold_past_two_seconds(broadcaster, monkeypatch):
+    clock = {'now': 100.}
+    monkeypatch.setattr(streamer.time, 'monotonic', lambda: clock['now'])
+    good = broadcaster.update_frame(camera_wall(), grid_shape=(2, 2))
+    for stamp, missing in [(101., (0,)), (102.75, (0, 1)), (102.99, (0, 1, 2))]:
+        clock['now'] = stamp
+        broadcaster.update_frame(camera_wall(missing), grid_shape=(2, 2))
+        assert broadcaster.get_jpeg() == good
+        assert broadcaster.frame_id == 1
+    clock['now'] = 103.
+    partial = broadcaster.update_frame(camera_wall((0, 1, 2), value=90), grid_shape=(2, 2))
+    assert broadcaster.get_jpeg() == partial and partial != good
+    assert broadcaster.frame_id == 2 and broadcaster.last_update_monotonic == 103.
+    clock['now'] = 103.1
+    newer = broadcaster.update_frame(camera_wall((0, 1, 2), value=110), grid_shape=(2, 2))
+    assert broadcaster.get_jpeg() == newer and newer != partial
+    assert broadcaster.frame_id == 3  # Persistent unavailable panes do not re-arm the hold.
+
+
+def test_unused_pane_does_not_keep_a_recovered_canary_on_hold(broadcaster, monkeypatch):
+    clock = {'now': 100.}
+    monkeypatch.setattr(streamer.time, 'monotonic', lambda: clock['now'])
+    baseline = broadcaster.update_frame(camera_wall((3,)), grid_shape=(2, 2))
+    clock['now'] = 100.2
+    broadcaster.update_frame(camera_wall((0, 3)), grid_shape=(2, 2))
+    assert broadcaster.get_jpeg() == baseline
+    clock['now'] = 100.5
+    recovered = broadcaster.update_frame(camera_wall((3,), value=100), grid_shape=(2, 2))
+    assert broadcaster.get_jpeg() == recovered and recovered != baseline
+    assert broadcaster.frame_id == 2
+
+
+@pytest.mark.parametrize('shape,grid', [((120, 200), (2, 2)), ((96, 160), (1, 4))])
+def test_resolution_or_grid_change_discards_previous_canary_hold(broadcaster, monkeypatch, shape, grid):
+    clock = {'now': 100.}
+    monkeypatch.setattr(streamer.time, 'monotonic', lambda: clock['now'])
+    baseline = broadcaster.update_frame(camera_wall(), grid_shape=(2, 2))
+    clock['now'] = 100.2
+    broadcaster.update_frame(camera_wall((0,)), grid_shape=(2, 2))
+    assert broadcaster.get_jpeg() == baseline
+    clock['now'] = 100.4
+    current = broadcaster.update_frame(camera_wall((0,), shape=shape, grid_shape=grid), grid_shape=grid)
+    assert broadcaster.get_jpeg() == current and current != baseline
+    assert broadcaster.frame_id == 2
+    assert broadcaster.grid_shape == grid
+    clock['now'] = 100.6
+    newer = broadcaster.update_frame(camera_wall((0,), shape=shape, grid_shape=grid, value=90), grid_shape=grid)
+    assert broadcaster.get_jpeg() == newer
+    assert broadcaster.frame_id == 3
+
+
+def test_precomputed_raw_quality_is_reused_without_rescanning(broadcaster, monkeypatch):
+    source = np.full((96, 160, 3), 80, dtype=np.uint8)
+    source[:48, :80] = 0
+    quality = analyze_black_panes(source, 2, 2)
+    monkeypatch.setattr(streamer, 'analyze_black_panes',
+                        Mock(side_effect=AssertionError('quality should not be recomputed')))
+    annotated = source.copy()
+    cv2.rectangle(annotated, (4, 4), (70, 40), (255, 255, 255), -1)
+    current = broadcaster.update_frame(annotated, source_frame=source, grid_shape=(2, 2),
+                                       quality=quality)
+    received, metadata = broadcaster.get_preview_frame(timeout=0)
+    assert received == current and current
+    assert metadata['frame_id'] == 1
+
+
+def test_main_skips_wholly_blank_capture_before_inference_but_processes_partial_wall(
+        broadcaster, monkeypatch):
+    import main as application
+    from trajectory import TrackingConfig
+
+    black = np.zeros((96, 160, 3), dtype=np.uint8)
+    for row in range(4):
+        for column in range(4):
+            black[row * 24 + 2, column * 40 + 2:column * 40 + 7] = 255
+    partial = black.copy()
+    partial[24:48, 40:80] = 50
+    good = np.full((96, 160, 3), 60, dtype=np.uint8)
+    camera = Mock()
+    camera.get_frame.side_effect = [black, partial, good, KeyboardInterrupt()]
+    pipeline = SimpleNamespace(
+        tracking_config=TrackingConfig(rows=4, columns=4, min_movement_frames=0),
+        run_inference=Mock(return_value=([], [])), pane_scores={}, preview_boxes=[],
+        trackers={}, stream_generation=0, detectors=[], device='cpu',
+        draw_trajectories=Mock(), get_model_colors=lambda: {}, get_confirmed_panes=lambda: [])
+    health, lights, sender, callback = Mock(), Mock(), Mock(), Mock()
+    encoding = Mock(wraps=broadcaster.update_frame)
+    monkeypatch.setattr(broadcaster, 'update_frame', encoding)
+    overrides = {
+        'get_camera_manager': lambda: camera, 'get_model_pipeline': lambda: pipeline,
+        'RuntimeHealth': lambda *args: health, 'start_preview_server': lambda **kwargs: None,
+        'get_broadcaster': lambda: broadcaster, 'initialize_bot': lambda: None,
+        'AlertMediaSender': lambda *args, **kwargs: sender, 'LightingService': lambda config: lights,
+        'config': {'lighting': {'enabled': False}}, 'DEBUG_MODE': False, 'INTER_FRAME_DELAY': 0,
+        'ALERT_MEDIA_CONFIG': {'debug_mode': False, 'zoom_enabled': False},
+    }
+    for name, value in overrides.items():
+        monkeypatch.setattr(application, name, value)
+    monkeypatch.setattr(application.time, 'sleep', lambda seconds: None)
+    application.main(frame_callback=callback)
+    assert pipeline.run_inference.call_count == 2
+    assert pipeline.run_inference.call_args_list[0].args[0] is partial
+    assert pipeline.run_inference.call_args_list[1].args[0] is good
+    assert health.frame.call_count == 2
+    assert encoding.call_count == callback.call_count == 2
+    assert encoding.call_args_list[0].kwargs['quality'].blank_panes == tuple(
+        index for index in range(16) if index != 5)
+    assert encoding.call_args_list[1].kwargs['quality'].blank_panes == ()
+    sender.submit.assert_not_called()
+    lights.offer.assert_not_called()
+    lights.close.assert_called_once()
+    camera.stop.assert_called_once()
 
 
 @pytest.mark.parametrize('existing_frame', [False, True])
@@ -193,6 +499,8 @@ def test_http_metadata_and_jpeg_remain_paired_during_concurrent_updates(
         preview_server, broadcaster, monkeypatch):
     expected = {}
     grids = {frame_id: (1 + frame_id % 4, 1 + frame_id % 5) for frame_id in range(1, 41)}
+    masks = {frame_id: ((frame_id % (rows * columns),) if rows * columns > 1 else ())
+             for frame_id, (rows, columns) in grids.items()}
     for frame_id in range(1, 41):
         ok, encoded = cv2.imencode('.jpg', np.full((64, 96, 3), frame_id * 5, dtype=np.uint8))
         assert ok
@@ -200,7 +508,17 @@ def test_http_metadata_and_jpeg_remain_paired_during_concurrent_updates(
     identifiers = iter(expected)
     monkeypatch.setattr(streamer.cv2, 'imencode',
                         lambda *args: (True, np.frombuffer(expected[next(identifiers)], dtype=np.uint8)))
-    publish(broadcaster, grid_shape=grids[1])
+
+    def publish_frame(frame_id):
+        raw = np.full((96, 160, 3), 40, dtype=np.uint8)
+        rows, columns = grids[frame_id]
+        for index in masks[frame_id]:
+            row, column = divmod(index, columns)
+            raw[row * 96 // rows:(row + 1) * 96 // rows,
+                column * 160 // columns:(column + 1) * 160 // columns] = 0
+        broadcaster.update_frame(raw, grid_shape=grids[frame_id])
+
+    publish_frame(1)
     _, first_headers, first_body = request(preview_server, '/preview-frame')
     assert first_body == expected[int(first_headers['X-Frame-Id'])]
     assert_frame_headers(first_headers, broadcaster, 1, grids[1])
@@ -209,7 +527,7 @@ def test_http_metadata_and_jpeg_remain_paired_during_concurrent_updates(
     def produce():
         try:
             for frame_id in range(2, 41):
-                publish(broadcaster, grid_shape=grids[frame_id])
+                publish_frame(frame_id)
                 time.sleep(.003)
         except BaseException as exc:
             errors.append(exc)
